@@ -104,19 +104,19 @@ class Typeface{}
 class Paint{enum Style{FILL}Typeface font=new Typeface();Typeface getTypeface(){return font;}void setTypeface(Typeface f){font=f;}void setStyle(Style s){}void setColor(int c){}void setTextSize(float size){}float measureText(String s){return s.length()*4;}}
 class Canvas{int hints;void drawColor(int c){}void drawRoundRect(float a,float b,float c,float d,float e,float f,Paint p){++hints;}}
 class SystemClock{static long now=1000;static long uptimeMillis(){return now;}}
-class TouchLayout{static final int COUNT=1,FIRE=0,WEAPON=1;}
+class TouchLayout{static final int COUNT=2,FIRE=0,WEAPON=1,INVENTORY=1;}
 class Base{protected void onDraw(Canvas c){}}
 class PortPreferences{int bits;void put(String key,int value){assert key.equals("touchHints");bits=value;}}
 public class GameplayHintCheck extends Base{
     static final int HINT_LOOK=1,HINT_WEAPON=128,HINT_ACTIONS=256,HINT_VITALS=1024,HINT_AMMO=2048,TOOL_DONE=0,TOOL_RESET=1,TOOL_BUTTONS=2;
     static final int CONTEXT_CINEMATIC=1<<12,CONTEXT_VITALS=1<<13,HANDS_PLASMID=1<<18,HANDS_HOLDING=1<<16;
-    boolean vitalsControl=true,touchEnabled=true,touchPrompts=true;void drawVitals(Canvas c){}
+    boolean vitalsControl=true,touchEnabled=true,touchPrompts=true,reloadRadial;void drawVitals(Canvas c){}
     int vehicleFlags,weaponSlots;final Runnable hintCheck=()->{};
     void postDelayed(Runnable job,long delay){assert job==hintCheck&&delay>0;}
     boolean handsAllow(int control){return control==TouchLayout.WEAPON;}
     static final long HINT_MS=5500;
     boolean layoutDirty,playing=true,editing,pieOpen,authoritative=true,layoutPending;
-    final Paint paint=new Paint();Typeface editorFont;final boolean[]shown={false};
+    final Paint paint=new Paint();Typeface editorFont;final boolean[]shown={false,false};
     final float[][]tools={{10,10,100,40},{110,10,200,40},{210,10,300,40},{310,10,400,40}};float dp=1;int toolPressed=-1,editControl=-1;
     int hintsSeen,pies,saves,invalidations,releases;long hintUntil,resetDeadline,posted;String hintText;
     final PortPreferences prefs=new PortPreferences();final java.util.ArrayList<String>drawn=new java.util.ArrayList<>(),announced=new java.util.ArrayList<>();
@@ -125,6 +125,7 @@ public class GameplayHintCheck extends Base{
     void invalidate(){++invalidations;}void postInvalidateDelayed(long delay){posted=delay;}void announceForAccessibility(String s){announced.add(s);}
     void release(){++releases;}void buildLayout(){layoutDirty=false;}void loadEditorStyle(){}
     void drawStick(Canvas c){}void drawControl(Canvas c,int id){}void drawEditorCaption(Canvas c,int id){}void drawPie(Canvas c){++pies;}
+    void drawEditorInventory(Canvas c){}
     boolean iosScheme(){return false;}void drawIos(Canvas c){}
     void drawText(Canvas c,String s,float x,float y,float size,float max,int color){drawn.add(s);}
     void drawPill(Canvas c,float[]r,String s,boolean pressed){drawn.add(s);}
@@ -221,8 +222,11 @@ public class GyroContextCheck {
         methods = "\n".join(self._method(source, name) for name in ("private void weaponDown", "private void startPicker",
             "private void weaponMove", "private void weaponStick", "private void weaponUp", "private void cancelWeapon",
             "private int[] pieItems(int kind)", "private boolean inRadial(", "private boolean availableInRadial(",
-            "private void pieSelect(", "private int action(", "private int displayMode(",
-            "private boolean editable(", "private boolean gameplayAllows("))
+            "private void pieSelect(", "private boolean pieDown(",
+            "private void pieMove(", "private void pieUp(", "private void closePie(",
+            "private int action(", "private int displayMode(",
+            "private boolean editable(", "private boolean gameplayAllows(", "private int inventoryDisplayMode("))
+        vitals_hold = self._method(source, "private final Runnable vitalsHold") + ";"
         program = r'''
 package org.bioshock.port;
 import java.util.Arrays;
@@ -230,73 +234,168 @@ class ViewConfiguration {
     static ViewConfiguration get(Object context){return new ViewConfiguration();}
     int getScaledTouchSlop(){return 8;}
 }
-class HapticFeedbackConstants {static final int VIRTUAL_KEY=1,LONG_PRESS=2;}
+class HapticFeedbackConstants {static final int VIRTUAL_KEY=1,LONG_PRESS=2,CLOCK_TICK=3;}
 public class BioShockGestures {
     static final int PIE_ACTIONS=0,PIE_ABILITIES=1,PIE_TOOLS=2,PIE_CONTROL=-100,SEATS=-6,MORE_MAIN=-7,TOOLS=-9,
         SETTINGS=-3,MORE=-1,MODE=-2,KEYBOARD=-4,WEAPON=-5,CONTEXT_CINEMATIC=1<<12,CONTEXT_MOVEMENT_ONLY=1<<14;
-    static final long PICK_HOLD_MS=300;
+    static final int IOS_ACTIVE_PLASMID=1<<28;
+    boolean reloadRadial,reloadDoubleTap;
+    final ReloadGesture reload=new ReloadGesture();
+    boolean iosScheme(){return false;}
     static class Capture implements TouchInput.Sink {
-        int held,pressed;
+        int held,pressed;float sx,sy;
         public void submit(float x,float y,float dx,float dy,int mask){pressed|=mask&~held;held=mask;}
-        public boolean stick(float x,float y){return true;}
+        public boolean stick(float x,float y){sx=x;sy=y;return true;}
         public void reset(){held=0;}
     }
     final Capture capture=new Capture();final TouchInput input=new TouchInput(capture);
     static final int PICKER_ACTIVE=1<<21;
-    static class GameActivity {static int phase,slot;static boolean nativeTouchWeapon(int p,int s,long c){phase=p;slot=s;return true;}}
+    static class GameActivity {
+        static int phase,slot,aimMode=-2,aimCommit=-1;
+        static boolean nativeTouchWeapon(int p,int s,long c){phase=p;slot=s;return true;}
+        static void nativeRadialAim(int mode,int commit){aimMode=mode;aimCommit=commit;}
+    }
     int weaponId=-1,weaponSwipe,pickerRow=-1,pickerStep,weaponSlots;long cursorContext=3;int ticks;void weaponTick(){++ticks;}
-    int vehicleFlags,pieSource;
-    float pieX,pieY;
-    boolean playing=true,touchEnabled=true,showUse=true,showMore;
+    int vehicleFlags,pieSource,pieId=-1,pieSelected=-1,swallowed=-1,vitalsId=-1;
+    int[] pieItems;
+    float pieX,pieY,pieR=100,pieStartX,pieStartY,vitalsX=100,vitalsY=40;
+    boolean pieOpen,pieSticky,pieDragged,editing;
+    static final int HINT_VITALS=1024;
+    void markHint(int hint){assert hint==HINT_VITALS;}
+    boolean playing=true,touchEnabled=true,showUse=true,showMore,showWeaponBar=true;
+    final InventoryBar inventoryBar=new InventoryBar();
+    static class SystemClock {static long uptimeMillis(){return 100;}}
+    boolean inventoryBarAvailable(){return vehicleFlags==0;}
+    void refreshInventory(){}
     final int[] customDisplay=new int[TouchLayout.COUNT];
     BioShockGestures(){Arrays.fill(customDisplay,-1);}
     boolean handsAllow(int control){return true;}
     Runnable settingsAction;
     void activate(int control){assert control==TouchLayout.PAUSE;input.pulse(TouchInput.PAUSE);}
-    void openPie(int id,float x,float y,int kind,int source){}
+    void openPie(int id,float x,float y,int kind,int source){
+        pieItems=pieItems(kind);pieSource=source;pieId=id;pieOpen=true;
+        pieSelected=-1;pieSticky=pieDragged=false;pieStartX=x;pieStartY=y;pieX=200;pieY=200;
+    }
     void release(){}
     boolean weaponPicker,weaponSwiped,pending;float dp=1,weaponX,weaponY,weaponLastX,weaponLastY;
     final Runnable weaponHold=new Runnable(){public void run(){startPicker();}};
     Object getContext(){return this;}void invalidate(){}void haptic(int type){}
-    void postDelayed(Runnable action,long delay){assert delay==PICK_HOLD_MS;pending=true;}
+    void postDelayed(Runnable action,long delay){assert delay==ReloadGesture.HOLD_MS-SystemClock.uptimeMillis();pending=true;}
     void removeCallbacks(Runnable action){pending=false;}
-''' + methods + r'''
+''' + methods + vitals_hold + r'''
     void hold(){if(pending){pending=false;weaponHold.run();}}
     void clean(){input.cancel();capture.pressed=0;}
     static void pause(){try{Thread.sleep(170);}catch(InterruptedException e){throw new RuntimeException(e);}}
     static boolean contains(int[] items,int target){for(int item:items)if(item==target)return true;return false;}
     public static void main(String[] args){
         BioShockGestures g=new BioShockGestures();
+        assert ReloadGesture.HOLD_MS==220;
+        // Off by default: even a long stationary contact only reloads, with no picker.
+        g.weaponDown(30,100,100,0);assert !g.pending;g.hold();g.weaponUp(100,100,1000);
+        assert !g.weaponPicker&&g.capture.pressed==TouchInput.RELOAD;g.clean();
+        // Default OFF must never enter native radial dispatch, for either hold duration or cancel.
+        for(long duration:new long[]{500,2000})for(boolean drag:new boolean[]{false,true}){
+            GameActivity.aimMode=-2;GameActivity.aimCommit=-1;
+            g.weaponDown(50,100,100,0);assert !g.pending;g.hold();
+            if(drag)g.weaponMove(100,180);
+            g.weaponUp(100,drag?180:100,duration);
+            assert GameActivity.aimMode==-2 && GameActivity.aimCommit==-1 && !g.reload.paused();
+            assert g.capture.pressed==(drag?0:TouchInput.RELOAD) && g.capture.held==0;g.clean();
+            g.weaponDown(51,100,100,0);g.cancelWeapon();g.hold();
+            assert GameActivity.aimMode==-2 && g.capture.pressed==0 && g.capture.held==0;g.clean();
+        }
         assert TouchInput.RELOAD==(1<<23)&&TouchInput.HEAL==(1<<24)&&TouchInput.HACK==(1<<25);
         assert TouchInput.RESCUE==(1<<11)&&TouchInput.HELP==(1<<12)&&TouchInput.LOG==(1<<20)&&TouchInput.WALK==(1<<22);
-        g.weaponDown(1,100,100,0);g.weaponUp(101,101,50);
-        assert g.capture.pressed==TouchInput.RELOAD&&g.capture.held==0&&!g.pending;g.clean();
+        // Swipes still cycle while the wheel setting is off.
         g.weaponDown(2,100,100,0);g.weaponMove(160,100);assert !g.pending&&g.capture.pressed==0;g.weaponMove(180,100);g.hold();g.weaponUp(180,100,500);
         assert g.capture.pressed==TouchInput.NEXT&&g.capture.held==0;g.clean();
         pause();g.weaponDown(3,100,100,0);g.weaponMove(20,100);g.weaponUp(20,100,500);
         assert g.capture.pressed==TouchInput.PREVIOUS&&g.capture.held==0;g.clean();
         g.weaponDown(4,100,100,0);g.weaponMove(100,160);g.hold();g.weaponUp(100,160,500);
         assert g.capture.pressed==0&&!g.pending;g.clean();
-        g.weaponDown(5,100,100,0);g.hold();assert g.weaponPicker&&g.capture.held==TouchInput.PICKER;
-        g.weaponUp(100,100,300);assert g.capture.pressed==TouchInput.PICKER&&g.capture.held==0;g.clean();
-        g.weaponDown(6,100,100,0);g.hold();g.cancelWeapon();assert g.weaponId==-1&&!g.weaponPicker&&g.capture.held==0;
-        g.weaponSlots=PICKER_ACTIVE;g.weaponDown(7,100,100,0);g.hold();
-        g.weaponMove(100,60);assert GameActivity.phase==4&&GameActivity.slot==15;
-        g.weaponMove(196,60);assert GameActivity.phase==4&&GameActivity.slot==17;
-        g.weaponMove(148,150);assert GameActivity.phase==5&&GameActivity.slot==16;
-        g.weaponUp(148,150,800);assert GameActivity.phase==6;g.clean();
-        g.weaponDown(8,100,100,0);g.hold();g.weaponUp(100,100,400);assert GameActivity.phase==7;g.clean();
         pause();g.weaponDown(9,100,100,0);int before=g.ticks;g.weaponMove(400,100);assert g.ticks-before==1;
         pause();g.weaponMove(320,100);assert g.ticks-before==2;g.weaponMove(250,100);assert g.ticks-before==2;g.weaponUp(250,100,900);g.clean();
         pause();g.weaponDown(10,100,100,0);before=g.ticks;g.weaponMove(180,100);pause();g.weaponMove(100,100);g.weaponUp(100,100,900);
         assert g.ticks-before==2;
         assert (g.capture.pressed&TouchInput.RELOAD)==0;g.clean();
+        // A quick second tap toggles hands and does not reload again.
+        g.reloadDoubleTap=true;
+        g.weaponDown(40,100,100,0);g.weaponUp(100,100,80);assert g.capture.pressed==TouchInput.RELOAD;
+        g.capture.pressed=0;g.weaponDown(41,100,100,120);g.weaponUp(100,100,180);
+        assert g.capture.pressed==TouchInput.ALT&&g.capture.held==0;g.clean();g.reloadDoubleTap=false;
+        g.reloadRadial=true;
+        g.weaponDown(1,100,100,0);g.weaponUp(101,101,50);
+        assert g.capture.pressed==TouchInput.RELOAD&&g.capture.held==0&&!g.pending;g.clean();
+        // With the wheel on, a sideways drag neither cycles nor cancels the hold.
+        g.weaponDown(12,100,100,0);g.weaponMove(180,100);assert g.pending&&g.capture.pressed==0;
+        g.hold();assert g.weaponPicker&&g.capture.held==TouchInput.PICKER&&GameActivity.aimMode==0;
+        g.weaponMove(20,100);assert GameActivity.aimMode==0&&g.capture.sx<0&&g.capture.sx>=-1f;
+        g.weaponMove(-30,100);assert GameActivity.aimMode==0&&g.capture.sx<0;
+        g.weaponUp(20,100,500);assert g.capture.held==0&&GameActivity.aimCommit==1&&!g.reload.paused();g.clean();
+        g.weaponDown(5,100,100,0);g.hold();assert g.weaponPicker&&g.capture.held==TouchInput.PICKER;
+        g.weaponUp(100,100,300);assert g.capture.pressed==TouchInput.PICKER&&g.capture.held==0&&GameActivity.aimCommit==0;g.clean();
+        g.weaponDown(6,100,100,0);g.hold();g.cancelWeapon();assert g.weaponId==-1&&!g.weaponPicker&&g.capture.held==0&&GameActivity.aimCommit==0;
+        g.weaponSlots=PICKER_ACTIVE;g.weaponDown(7,100,100,0);g.hold();
+        g.weaponMove(110,110);assert g.capture.sx==0&&g.capture.sy==0;
+        g.weaponMove(100,60);assert g.capture.sx==0&&g.capture.sy>0;
+        g.weaponMove(196,60);assert g.capture.sx>0&&g.capture.sy>0;
+        g.weaponMove(148,150);assert g.capture.sx>0&&g.capture.sy<0;
+        g.weaponUp(148,150,800);assert g.capture.held==0&&GameActivity.aimCommit==1;g.clean();
+        g.weaponDown(8,100,100,0);g.hold();g.weaponUp(100,100,400);assert g.capture.held==0;g.clean();
+        // ON: long hold/drag releases or cancels always send a close and leave no paused gesture.
+        for(long duration:new long[]{500,2000})for(boolean drag:new boolean[]{false,true})for(boolean cancel:new boolean[]{false,true}){
+            g.weaponDown(52,100,100,0);if(drag)g.weaponMove(180,100);g.hold();
+            assert g.reload.paused() && g.capture.held==TouchInput.PICKER;
+            if(cancel)g.cancelWeapon();else g.weaponUp(drag?180:100,100,duration);
+            assert GameActivity.aimCommit==(!cancel&&drag?1:0) && !g.reload.paused() && g.capture.held==0;
+            assert g.capture.pressed==TouchInput.PICKER;g.clean();
+        }
+        // Real GameControls cannot dispatch a category change for any drag or final-UP sample.
+        for(int category=0;category<2;++category)for(int direction=0;direction<16;++direction)for(float distance:new float[]{80,130,10000}){
+            g.vehicleFlags=category==1?IOS_ACTIVE_PLASMID:0;
+            g.weaponDown(60,100,100,0);g.hold();assert GameActivity.aimMode==category;
+            float x=100+(float)Math.cos(direction*Math.PI/8)*distance;
+            float y=100+(float)Math.sin(direction*Math.PI/8)*distance;
+            g.vehicleFlags=category==0?IOS_ACTIVE_PLASMID:0;
+            g.weaponMove(x,y);assert GameActivity.aimMode==category&&g.reload.mode()==category;
+            g.weaponUp(x,y,2000);assert GameActivity.aimMode==category&&GameActivity.aimCommit==1;
+            assert (g.capture.pressed&TouchInput.ALT)==0&&g.capture.held==0;g.clean();
+        }
+        g.vehicleFlags=0;
         int[] primary=g.pieItems(PIE_ACTIONS),abilities=g.pieItems(PIE_ABILITIES),tools=g.pieItems(PIE_TOOLS);
-        assert primary.length==8&&primary[0]==TouchInput.HEAL&&primary[1]==TouchInput.HACK;
+        assert primary.length==9&&primary[0]==TouchInput.HEAL&&primary[1]==TouchInput.HACK;
         assert contains(primary,TouchInput.RESCUE)&&contains(primary,TouchInput.HELP)&&contains(primary,TouchInput.BEST)&&contains(primary,TouchInput.TAUNT);
+        assert primary[primary.length-1]==TouchInput.LOG;
+        assert g.action(TouchLayout.PREVIOUS)==TouchInput.PREVIOUS&&g.action(TouchLayout.NEXT)==TouchInput.NEXT;
+        for(int control:new int[]{TouchLayout.PREVIOUS,TouchLayout.NEXT}){
+            assert g.displayMode(control)==0;
+            g.customDisplay[control]=TouchLayout.IN_RADIAL;
+            assert contains(g.pieItems(PIE_ACTIONS),PIE_CONTROL-control);
+            g.pieSelect(PIE_CONTROL-control);assert g.capture.pressed==g.action(control);g.clean();
+            g.customDisplay[control]=-1;
+        }
+        assert java.util.Arrays.stream(primary).filter(item->item==TouchInput.LOG).count()==1;
+        g.pieSelect(TouchInput.LOG);
+        assert g.capture.pressed==TouchInput.LOG&&g.capture.held==0;g.clean();
+        // The real health-gauge hold opens the main wheel. Both marking drag
+        // and a sticky second tap dispatch only the diary bit, with no heal.
+        double diaryAngle=TouchLayout.sectorAngle(primary.length-1,primary.length);
+        float diaryDx=(float)Math.sin(diaryAngle)*70,diaryDy=-(float)Math.cos(diaryAngle)*70;
+        g.vitalsId=20;g.vitalsHold.run();assert g.vitalsId==-1&&g.pieOpen&&g.pieSource==-1;
+        g.pieUp(g.vitalsX+diaryDx,g.vitalsY+diaryDy);
+        assert !g.pieOpen&&g.capture.pressed==TouchInput.LOG&&g.capture.held==0;g.clean();
+        g.vitalsId=21;g.vitalsHold.run();g.pieUp(g.vitalsX,g.vitalsY);
+        assert g.pieOpen&&g.pieSticky&&g.capture.pressed==0;
+        assert g.pieDown(22,g.pieX+diaryDx,g.pieY+diaryDy);
+        g.pieUp(g.pieX+diaryDx,g.pieY+diaryDy);
+        assert !g.pieOpen&&g.capture.pressed==TouchInput.LOG&&g.capture.held==0;g.clean();
+        g.vitalsId=23;g.vitalsHold.run();g.pieUp(g.vitalsX,g.vitalsY);
+        assert g.pieDown(24,g.pieX,g.pieY);g.pieUp(g.pieX,g.pieY);
+        assert !g.pieOpen&&g.capture.pressed==0;
         for(int i=0;i<6;++i)assert contains(abilities,TouchInput.WEAPON1<<i);
         assert contains(abilities,TouchInput.AMMO_UP)&&contains(abilities,TouchInput.AMMO_DOWN);
-        assert contains(tools,TouchInput.SCORES)&&contains(tools,TouchInput.MAP)&&contains(tools,TouchInput.LOG)&&contains(tools,SETTINGS);
+        assert contains(tools,TouchInput.SCORES)&&contains(tools,TouchInput.MAP)&&contains(tools,SETTINGS);
+        assert !contains(tools,TouchInput.LOG);
         for(int[] items:new int[][]{primary,abilities,tools})for(int item:items)assert item!=0;
         g.cursorContext=2;
         g.customDisplay[TouchLayout.HACK]=TouchLayout.ON_SCREEN;
@@ -306,6 +405,11 @@ public class BioShockGestures {
         int[] edited=g.pieItems(PIE_ACTIONS);
         assert !contains(edited,TouchInput.HACK)&&contains(edited,PIE_CONTROL-TouchLayout.DUCK);
         assert contains(edited,PIE_CONTROL-TouchLayout.FIRE2)&&contains(edited,PIE_CONTROL-TouchLayout.WEAPON);
+        assert !contains(edited,PIE_CONTROL-TouchLayout.INVENTORY);
+        g.customDisplay[TouchLayout.INVENTORY]=TouchLayout.IN_RADIAL;
+        assert contains(g.pieItems(PIE_ACTIONS),PIE_CONTROL-TouchLayout.INVENTORY);
+        g.pieSelect(PIE_CONTROL-TouchLayout.INVENTORY);
+        assert g.inventoryBar.open&&g.capture.pressed==0;
         g.pieSelect(PIE_CONTROL-TouchLayout.FIRE2);
         assert g.capture.pressed==TouchInput.FIRE&&g.capture.held==0;g.clean();
         g.pieSelect(PIE_CONTROL-TouchLayout.WEAPON);
@@ -323,7 +427,9 @@ public class BioShockGestures {
             path.write_text(program, encoding="utf-8")
             subprocess.run([java / "javac.exe", "--release", "8", "-encoding", "UTF-8", "-d", temporary,
                             touch_input_source(temporary),
-                            ROOT / "android/app/src/org/bioshock/port/TouchLayout.java", path], check=True)
+                            ROOT / "android/app/src/org/bioshock/port/TouchLayout.java",
+                            ROOT / "android/app/src/org/bioshock/port/ReloadGesture.java",
+                            ROOT / "android/app/src/org/bioshock/port/InventoryBar.java", path], check=True)
             subprocess.run([java / "java.exe", "-ea", "-cp", temporary, "org.bioshock.port.BioShockGestures"], check=True)
 
     def test_pie_captions_fit_each_sector_without_squashing(self):
@@ -365,6 +471,11 @@ public class PieFitCheck {
 ''' + methods + r'''
     public static void main(String[] args){
         PieFitCheck view=new PieFitCheck();Canvas c=new Canvas();int cases=0;
+        assert view.pieLabel(TouchInput.LOG,false).equals("Audio");
+        assert view.pieLabel(TouchInput.LOG,true).equals("Play unread audio log (T)");
+        view.russian=true;
+        assert view.pieLabel(TouchInput.LOG,false).equals("Аудио");
+        assert view.pieLabel(TouchInput.LOG,true).equals("Прослушать аудиодневник (T)");
         for(float density:new float[]{1,2.75f,3,3.5f})for(float[] screen:new float[][]{{2400,1080},{1920,1080},{1280,720},{2560,1600},{3200,1440}})
         for(float scale:new float[]{.65f,1,1.6f})for(boolean russian:new boolean[]{false,true})
         for(int kind:new int[]{PIE_ACTIONS,PIE_ABILITIES,PIE_TOOLS})for(int profile=0;profile<5;++profile){
@@ -535,7 +646,14 @@ public class ImeGuardCheck extends EditorBase {
         // The layout editor moves the same controls except Pause, which keeps its corner.
         view.editing=true;assert view.only(TouchLayout.FIRE,TouchLayout.ALT,TouchLayout.JUMP,TouchLayout.DUCK,
             TouchLayout.USE,TouchLayout.WEAPON,TouchLayout.AIM,TouchLayout.RESCUE,TouchLayout.HARVEST,TouchLayout.REROLL,TouchLayout.HACK,
-            TouchLayout.MORE,TouchLayout.FIRE2);view.editing=false;view.profile=0;
+            TouchLayout.MORE,TouchLayout.FIRE2,TouchLayout.PREVIOUS,TouchLayout.NEXT);view.editing=false;view.profile=0;
+        // Optional cycling actions share the screen/More display flags of other controls.
+        assert !view.visible(TouchLayout.PREVIOUS)&&!view.visible(TouchLayout.NEXT);
+        view.customDisplay[TouchLayout.PREVIOUS]=TouchLayout.ON_SCREEN;
+        assert view.visible(TouchLayout.PREVIOUS);
+        view.customDisplay[TouchLayout.PREVIOUS]=TouchLayout.IN_RADIAL;
+        assert !view.visible(TouchLayout.PREVIOUS);
+        view.customDisplay[TouchLayout.PREVIOUS]=-1;
         // Without a script publisher the manual PLAY/MENU fallback remains.
         view.authoritative=false;view.cursorContext=0;view.playing=false;
         assert view.only(TouchLayout.SETTINGS,TouchLayout.MODE);
@@ -758,7 +876,7 @@ public class GeometryCheck {
     static final int HANDS_HOLDING=1<<16,HANDS_WEAPON=1<<17,HANDS_PLASMID=1<<18,HANDS_MELEE=1<<19,HANDS_VALID=1<<20;
     boolean showMore;
     static class Insets {int left,top,right,bottom;} final Insets safe=new Insets();
-    int w=2400,h=1080;int getWidth(){return w;}int getHeight(){return h;}
+    int w=2400,h=1080,bottomGestureInset;int getWidth(){return w;}int getHeight(){return h;}
     final float[] controlX=new float[TouchLayout.COUNT],controlY=new float[TouchLayout.COUNT],controlR=new float[TouchLayout.COUNT],
         customX=new float[TouchLayout.COUNT],customY=new float[TouchLayout.COUNT];
     final boolean[] shown=new boolean[TouchLayout.COUNT];

@@ -188,12 +188,129 @@ typedef struct gl_shader {
 
 typedef struct gl_program {
     r10_shader *vs, *ps;
+    uint64_t vs_hash, ps_hash;
     GLuint id;
     struct gl_program *next;
 } gl_program;
 
 #define PROGRAM_BUCKETS 4096
 static gl_program *programs[PROGRAM_BUCKETS];
+/* Only released programs enter this bounded cache. Active programs keep the original object lifetime,
+ * so a busy scene cannot thrash an arbitrary active-program limit. No shader-object pointers survive
+ * retirement; the executable's GLSL/interface and clip mode are fixed by the library and this context. */
+#define RETIRED_PROGRAM_MAX 256u
+static struct retired_program { uint64_t vs, ps, age; GLuint id; } retired_programs[RETIRED_PROGRAM_MAX];
+static uint32_t retired_program_count;
+static uint64_t retired_program_clock, retired_program_hits, retired_program_kept, retired_program_evicted;
+static uint64_t active_program_hits;
+static uint64_t foreground_compiles, foreground_compile_ns, foreground_links, foreground_link_ns;
+static uint64_t foreground_binaries, foreground_binary_ns;
+static uint64_t foreground_link_call_ns, foreground_binary_load_ns;
+static int program_reuse = -1, program_audit;
+
+static int program_reuse_enabled(void)
+{
+    if (program_reuse < 0) {
+        const char *reuse = getenv("BIOSHOCK_R10_PIPE_REUSE"), *audit = getenv("BIOSHOCK_R10_PIPE_AUDIT");
+        program_reuse = !(reuse && *reuse == '0');
+        program_audit = audit && *audit && *audit != '0';
+    }
+    return program_reuse;
+}
+
+static void delete_game_program(GLuint id)
+{
+    if (!id) return;
+    /* A deleted GL name can be recycled while the old executable is still bound. */
+    if (draw_shadow.program == id) draw_shadow_forget();
+    glDeleteProgram(id);
+}
+
+static GLuint take_retired_program(uint64_t vs, uint64_t ps)
+{
+    if (!program_reuse_enabled()) return 0;
+    for (uint32_t i = 0; i < retired_program_count; ++i) {
+        if (retired_programs[i].vs != vs || retired_programs[i].ps != ps) continue;
+        GLuint id = retired_programs[i].id;
+        retired_programs[i] = retired_programs[--retired_program_count];
+        ++retired_program_hits;
+        return id;
+    }
+    return 0;
+}
+
+static GLuint find_active_program(uint64_t vs, uint64_t ps)
+{
+    if (!program_reuse_enabled()) return 0;
+    /* Equivalent live D3D objects use the same immutable executable. Their per-draw
+     * constants and resources remain bindings, not mutable program uniforms. */
+    for (unsigned b = 0; b < PROGRAM_BUCKETS; ++b)
+        for (gl_program *p = programs[b]; p; p = p->next)
+            if (p->id && p->vs_hash == vs && p->ps_hash == ps) {
+                ++active_program_hits;
+                return p->id;
+            }
+    return 0;
+}
+
+static int program_has_active_owner(GLuint id)
+{
+    for (unsigned b = 0; b < PROGRAM_BUCKETS; ++b)
+        for (gl_program *p = programs[b]; p; p = p->next)
+            if (p->id == id) return 1;
+    return 0;
+}
+
+static void retire_program(gl_program *p)
+{
+    if (!p->id) return;
+    if (program_has_active_owner(p->id)) return;
+    if (!program_reuse_enabled()) { delete_game_program(p->id); return; }
+    for (uint32_t i = 0; i < retired_program_count; ++i) {
+        if (retired_programs[i].vs != p->vs_hash || retired_programs[i].ps != p->ps_hash) continue;
+        /* Equivalent live shader objects may have made two programs. Keep one executable. */
+        retired_programs[i].age = ++retired_program_clock;
+        delete_game_program(p->id);
+        return;
+    }
+    uint32_t slot = retired_program_count;
+    if (slot == RETIRED_PROGRAM_MAX) {
+        slot = 0;
+        for (uint32_t i = 1; i < retired_program_count; ++i)
+            if (retired_programs[i].age < retired_programs[slot].age) slot = i;
+        delete_game_program(retired_programs[slot].id);
+        ++retired_program_evicted;
+    } else ++retired_program_count;
+    retired_programs[slot] = (struct retired_program){p->vs_hash, p->ps_hash, ++retired_program_clock, p->id};
+    ++retired_program_kept;
+}
+
+static void release_game_programs(void)
+{
+    for (unsigned b = 0; b < PROGRAM_BUCKETS; ++b)
+        while (programs[b]) {
+            gl_program *p = programs[b]; programs[b] = p->next;
+            if (p->id && !program_has_active_owner(p->id)) delete_game_program(p->id);
+            free(p);
+        }
+    while (retired_program_count) delete_game_program(retired_programs[--retired_program_count].id);
+}
+
+static void report_program_reuse(uint64_t frame)
+{
+    int enabled = program_reuse_enabled();
+    if (frame % 300 == 0) {
+        R10_LOG("GLES program reuse frame %llu: %llu hits, %llu kept, %llu evicted, %u retired live; enabled %d (%llu active, %llu retired)",
+                (unsigned long long)frame, (unsigned long long)(active_program_hits + retired_program_hits),
+                (unsigned long long)retired_program_kept, (unsigned long long)retired_program_evicted, retired_program_count, enabled,
+                (unsigned long long)active_program_hits, (unsigned long long)retired_program_hits);
+        R10_LOG("GLES foreground work frame %llu: compile %llu/%.3f ms; link %llu/%.3f ms; cached-program %llu/%.3f ms; link-call %.3f ms; binary-load %.3f ms",
+                (unsigned long long)frame, (unsigned long long)foreground_compiles, foreground_compile_ns / 1e6,
+                (unsigned long long)foreground_links, foreground_link_ns / 1e6,
+                (unsigned long long)foreground_binaries, foreground_binary_ns / 1e6,
+                foreground_link_call_ns / 1e6, foreground_binary_load_ns / 1e6);
+    }
+}
 static GLuint null_fragment[2];
 static char *clip_fragment_test;  /* library-wide varying and discard, shared by both GL contexts */
 static GLuint vao, draw_fbo, read_fbo;
@@ -732,6 +849,8 @@ static void gles_shutdown(r10_device *d)
     (void)d;
     gl_warm_stop();
     release_warm_programs();
+    gl_current();
+    release_game_programs();
     if (null_fragment[1]) {
         gl_current();
         glDeleteShader(null_fragment[1]);
@@ -1205,7 +1324,11 @@ static GLuint compile_game_shader(const r10_lib_shader *lib, int clip)
     snprintf(what, sizeof what, "%s %016llx", lib->type ? "vertex shader" : "pixel shader", (unsigned long long)lib->hash);
     uint64_t start = r10_now_ns();
     GLuint id = compile_sources(lib->type ? GL_VERTEX_SHADER : GL_FRAGMENT_SHADER, count, sources, what);
-    if (!gl_warm_thread) void_perf_add(VOID_PERF_SHADER_COMPILE, r10_now_ns() - start, 0);
+    if (!gl_warm_thread) {
+        uint64_t elapsed = r10_now_ns() - start;
+        ++foreground_compiles; foreground_compile_ns += elapsed;
+        void_perf_add(VOID_PERF_SHADER_COMPILE, elapsed, 0);
+    }
     free(text);
     return id;
 }
@@ -1240,11 +1363,15 @@ static void gles_shader_destroy(r10_device *d, r10_shader *s)
     if (gs->has_program)
         for (unsigned b = 0; b < PROGRAM_BUCKETS; ++b)
             for (gl_program **p = &programs[b]; *p;) {
-                if ((*p)->vs == s || (*p)->ps == s) { gl_program *e = *p; *p = e->next; glDeleteProgram(e->id); free(e); }
+                if ((*p)->vs == s || (*p)->ps == s) { gl_program *e = *p; *p = e->next; retire_program(e); free(e); }
                 else p = &(*p)->next;
             }
     for (unsigned i = 0; i < 2; ++i) if (gs->id[i]) glDeleteShader(gs->id[i]);
-    if (gs->icb) glDeleteBuffers(1, &gs->icb);
+    if (gs->icb) {
+        glDeleteBuffers(1, &gs->icb);
+        /* Buffer deletion clears indexed bindings; a new shader can recycle its GL name. */
+        draw_shadow_forget();
+    }
     free(gs);
     s->be = NULL;
 }
@@ -1452,18 +1579,28 @@ static gl_program *program_for(r10_shader *vs, r10_shader *ps)
     gl_program *p = (gl_program *)calloc(1, sizeof *p);
     if (!p) return NULL;
     p->vs = vs; p->ps = ps;
+    p->vs_hash = vs->hash; p->ps_hash = ps ? ps->hash : 0;
     v->has_program = 1;
     if (f) f->has_program = 1;
-    p->id = take_warm_program(vs->hash, ps ? ps->hash : 0);
+    p->id = find_active_program(p->vs_hash, p->ps_hash);
+    if (!p->id) p->id = take_retired_program(p->vs_hash, p->ps_hash);
+    if (!p->id) p->id = take_warm_program(p->vs_hash, p->ps_hash);
     if (!p->id) {
         char path[1280];
         const char *cache = program_cache_path(path, vs->hash, ps ? ps->hash : 0);
         if (cache) {
             uint64_t start = r10_now_ns();
             void_machine_lend_begin();
+            uint64_t operation = r10_now_ns();
             p->id = load_program_binary(cache);
+            uint64_t load_ns = r10_now_ns() - operation;
             void_machine_lend_end();
-            if (p->id) void_perf_add(VOID_PERF_PROGRAM_CACHE, r10_now_ns() - start, 0);
+            if (p->id) {
+                uint64_t elapsed = r10_now_ns() - start;
+                ++foreground_binaries; foreground_binary_ns += elapsed;
+                foreground_binary_load_ns += load_ns;
+                void_perf_add(VOID_PERF_PROGRAM_CACHE, elapsed, 0);
+            }
         }
         if (!p->id) {
             int clip = emulate_program_clip(vs->lib);
@@ -1473,17 +1610,26 @@ static gl_program *program_for(r10_shader *vs, r10_shader *ps)
                 snprintf(what, sizeof what, "program %016llx + %016llx", (unsigned long long)vs->hash, (unsigned long long)(ps ? ps->hash : 0));
                 uint64_t start = r10_now_ns();
                 void_machine_lend_begin();
+                uint64_t operation = r10_now_ns();
                 p->id = link_program(vert, frag, what, cache);
+                foreground_link_call_ns += r10_now_ns() - operation;
                 if (p->id && cache) save_program_binary(p->id, cache);
                 void_machine_lend_end();
-                void_perf_add(VOID_PERF_PROGRAM_LINK, r10_now_ns() - start, 0);
+                uint64_t elapsed = r10_now_ns() - start;
+                ++foreground_links; foreground_link_ns += elapsed;
+                void_perf_add(VOID_PERF_PROGRAM_LINK, elapsed, 0);
             }
         }
         if (r10_dev) ++r10_dev->stats.pipelines;
     }
-    if (record_warm_programs && r10_dev && p->id)
-        R10_LOG("GLES first use frame %llu: vs %016llx ps %016llx", (unsigned long long)r10_dev->frame,
-                (unsigned long long)vs->hash, (unsigned long long)(ps ? ps->hash : 0));
+    if ((record_warm_programs || program_audit) && r10_dev && p->id)
+        R10_LOG("GLES first use frame %llu: vs %016llx ps %016llx; compile %llu/%.3f ms; link %llu/%.3f ms; cached-program %llu/%.3f ms; link-call %.3f ms; binary-load %.3f ms; reused %llu",
+                (unsigned long long)r10_dev->frame, (unsigned long long)vs->hash, (unsigned long long)(ps ? ps->hash : 0),
+                (unsigned long long)foreground_compiles, foreground_compile_ns / 1e6,
+                (unsigned long long)foreground_links, foreground_link_ns / 1e6,
+                (unsigned long long)foreground_binaries, foreground_binary_ns / 1e6,
+                foreground_link_call_ns / 1e6, foreground_binary_load_ns / 1e6,
+                (unsigned long long)(active_program_hits + retired_program_hits));
     p->next = programs[b];
     programs[b] = p;
     return p;
@@ -2258,6 +2404,7 @@ static uint32_t gles_present(r10_device *d, r10_resource *bb, uint32_t interval)
     }
     ring_next_segment();
     ++flush_gen;   /* the swap flushed the frame */
+    report_program_reuse(d->frame);
     GLenum e = glGetError();
     if (e) {
         static unsigned logged;

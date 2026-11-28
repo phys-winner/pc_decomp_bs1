@@ -263,38 +263,76 @@ static void sync_fullscreen_window(dxgi_swapchain *s, uint32_t width, uint32_t h
     void_window_d3d_fullscreen(hwnd, s->fullscreen ? width : 0, s->fullscreen ? height : 0);
 }
 
-static int make_backbuffer(dxgi_swapchain *s)
+/* The selected mode is still the base scene size and the DXGI mode reported to the
+ * game. The resource, fullscreen window and input use the physical output size. */
+static void backbuffer_size(int fullscreen, uint32_t w, uint32_t h, uint32_t size[2])
 {
-    uint32_t w, h, format;
-    memcpy(&w, s->desc, 4);
-    memcpy(&h, s->desc + 4, 4);
-    memcpy(&format, s->desc + 16, 4);
+    size[0] = w;
+    size[1] = h;
+    if (!fullscreen || w < 8 || h < 8 || w > 8192 || h > 8192 || !void_android_display_size) return;
+    const char *flag = getenv("BIOSHOCK_NATIVE_UI");
+    if (flag && !strcmp(flag, "0")) return;
+    int display_w, display_h;
+    if (!void_android_display_size(&display_w, &display_h) ||
+        display_w > 8192 || display_h > 8192 ||
+        display_w <= (int)w || display_h <= (int)h) return;
+    size[0] = (uint32_t)display_w;
+    size[1] = (uint32_t)display_h;
+}
+
+int r10_scene_base_size(uint32_t width, uint32_t height, uint32_t base[2])
+{
+    if (!r10_dev || !r10_dev->backbuffer || width != r10_dev->bb_width || height != r10_dev->bb_height ||
+        r10_dev->bb_base_width >= width || r10_dev->bb_base_height >= height) return 0;
+    base[0] = r10_dev->bb_base_width;
+    base[1] = r10_dev->bb_base_height;
+    return 1;
+}
+
+static int make_backbuffer(dxgi_swapchain *s, uint32_t w, uint32_t h, uint32_t format)
+{
     if (!w || !h) {
         uint32_t size[2];
         display_size(size);
         if (!w) w = size[0];
         if (!h) h = size[1];
-        memcpy(s->desc, &w, 4);
-        memcpy(s->desc + 4, &h, 4);
     }
-    r10_resource_desc desc = { 0 };
-    desc.dim = R10_DIM_TEXTURE2D;
-    desc.width = w; desc.height = h; desc.depth = 1; desc.mips = 1; desc.layers = 1;
-    desc.format = format ? format : 28;
-    desc.samples = 1;
-    desc.usage = D3D10_USAGE_DEFAULT;
-    desc.bind = D3D10_BIND_RENDER_TARGET | D3D10_BIND_SHADER_RESOURCE;
-    r10_resource *r = NULL;
-    if (r10_create_texture_internal(r10_dev, &desc, &r)) return 0;
-    r->is_backbuffer = 1;
+    uint32_t size[2];
+    backbuffer_size(s->fullscreen, w, h, size);
+    uint32_t texture_format = format ? format : 28;
+    uint32_t old_w, old_h, old_format;
+    memcpy(&old_w, s->desc, 4);
+    memcpy(&old_h, s->desc + 4, 4);
+    memcpy(&old_format, s->desc + 16, 4);
+    r10_resource *r = s->backbuffer;
+    if (!r || r->desc.width != size[0] || r->desc.height != size[1] ||
+        w != old_w || h != old_h || format != old_format) {
+        if (r && r->obj.com.refs > 1)
+            R10_LOG("ResizeBuffers with %d outstanding back buffer references", r->obj.com.refs - 1);
+        r10_resource_desc desc = { 0 };
+        desc.dim = R10_DIM_TEXTURE2D;
+        desc.width = size[0]; desc.height = size[1]; desc.depth = 1; desc.mips = 1; desc.layers = 1;
+        desc.format = texture_format;
+        desc.samples = 1;
+        desc.usage = D3D10_USAGE_DEFAULT;
+        desc.bind = D3D10_BIND_RENDER_TARGET | D3D10_BIND_SHADER_RESOURCE;
+        if (r10_create_texture_internal(r10_dev, &desc, &r)) return 0;
+        r->is_backbuffer = 1;
+        if (s->backbuffer) void_com_release(&s->backbuffer->obj.com);
+    }
+    memcpy(s->desc, &w, 4);
+    memcpy(s->desc + 4, &h, 4);
+    memcpy(s->desc + 16, &format, 4);
     s->backbuffer = r;
-    r10_dev->bb_width = w;
     r10_dev->backbuffer = r;
-    r10_dev->bb_height = h;
+    r10_dev->bb_width = size[0];
+    r10_dev->bb_height = size[1];
+    r10_dev->bb_base_width = w;
+    r10_dev->bb_base_height = h;
     /* The original ClipCursor uses GetClientRect on the fullscreen window. */
-    if (s->fullscreen) sync_fullscreen_window(s, w, h);
-    void_input_set_screen_size((int)w, (int)h);
-    R10_LOG("swap chain back buffer %ux%u %s", w, h, r->fmt->name);
+    if (s->fullscreen) sync_fullscreen_window(s, size[0], size[1]);
+    void_input_set_screen_size((int)size[0], (int)size[1]);
+    R10_LOG("swap chain back buffer %ux%u %s (mode %ux%u)", size[0], size[1], r->fmt->name, w, h);
     return 1;
 }
 
@@ -380,21 +418,11 @@ COM_METHOD(sc, ResizeBuffers, 6)
 {
     dxgi_swapchain *s = chain();
     uint32_t w = ARG(2), h = ARG(3), format = ARG(4);
-    uint32_t old_w = *(uint32_t *)s->desc, old_h = *(uint32_t *)(s->desc + 4), old_f = *(uint32_t *)(s->desc + 16);
-    if (!w || !h) { uint32_t size[2]; display_size(size); if (!w) w = size[0]; if (!h) h = size[1]; }
-    if (!format) format = old_f;
-    if (s->backbuffer && w == old_w && h == old_h && format == old_f) return 0;
-    if (s->backbuffer && s->backbuffer->obj.com.refs > 1) {
-        R10_LOG("ResizeBuffers with %d outstanding back buffer references", s->backbuffer->obj.com.refs - 1);
-    }
-    if (r10_dev && r10_dev->backbuffer == s->backbuffer) r10_dev->backbuffer = NULL;
-    if (s->backbuffer) { void_com_release(&s->backbuffer->obj.com); s->backbuffer = NULL; }
-    memcpy(s->desc, &w, 4);
-    memcpy(s->desc + 4, &h, 4);
-    memcpy(s->desc + 16, &format, 4);
+    if (!format) memcpy(&format, s->desc + 16, 4);
+    if (!make_backbuffer(s, w, h, format)) return E_OUTOFMEMORY_;
     uint32_t buffers = ARG(1);
     if (buffers) memcpy(s->desc + 40, &buffers, 4); /* BufferCount */
-    return make_backbuffer(s) ? 0 : E_OUTOFMEMORY_;
+    return 0;
 }
 COM_METHOD(sc, ResizeTarget, 2) { (void)chain(); return 0; }
 COM_METHOD(sc, GetContainingOutput, 2)
@@ -442,7 +470,10 @@ uint32_t r10_swapchain_create(r10_device *d, uint32_t desc_va, uint32_t *out)
     memcpy(s->desc, GPTR(desc_va), 60);
     s->base.kind = R10_KIND_SWAPCHAIN;
     s->fullscreen = !MEM32(desc_va + 48);
-    if (!make_backbuffer(s)) { free(s); return E_OUTOFMEMORY_; }
+    if (!make_backbuffer(s, MEM32(desc_va), MEM32(desc_va + 4), MEM32(desc_va + 16))) {
+        free(s);
+        return E_OUTOFMEMORY_;
+    }
     void_com_wrap(&s->base.com, &swapchain_class, 0);
     s->base.com.destroy = chain_destroy;
     *out = s->base.com.guest;

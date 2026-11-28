@@ -19,7 +19,21 @@ public final class LauncherHooks implements PortHooks {
         // Some gralloc implementations cannot display PanVK's compressed window buffers.
         String linear = "1".equals(Launch.option(context, "mesa_gralloc_linear")) ? "1" : "0";
         android.system.Os.setenv("MESA_GRALLOC_LINEAR", linear, true);
+        int options = 0;
+        if ("1".equals(Launch.option(context, "panvk_static_indices"))) options |= 0x002;
+        if ("1".equals(Launch.option(context, "panvk_batch_queries"))) options |= 0x004;
+        if ("1".equals(Launch.option(context, "panvk_defer_clears"))) options |= 0x010;
+        if ("1".equals(Launch.option(context, "panvk_early_queries"))) options |= 0x400;
+        android.system.Os.setenv("PORT_PANVK_OPTS", "0x" + Integer.toHexString(options), true);
+        android.system.Os.setenv("PORT_PANVK_JM", "1".equals(Launch.option(context, "panvk_jm_driver")) ? "1" : "0", true);
         android.util.Log.i("BioShock", "PanVK: MESA_GRALLOC_LINEAR=" + linear);
+    }
+
+    static void configureVulkan(Context context, String mode) throws android.system.ErrnoException {
+        if (!mode.startsWith("vulkan")) return;
+        android.system.Os.setenv("BIOSHOCK_R10_NATIVE_R32F", Launch.option(context, "vulkan_native_r32f"), true);
+        android.system.Os.setenv("BIOSHOCK_R10_PIPE_REUSE", Launch.option(context, "vulkan_pipeline_reuse"), true);
+        android.system.Os.setenv("BIOSHOCK_R10_PIPE_WARMUP", Launch.option(context, "vulkan_pipeline_warmup"), true);
     }
 
     @Override public String optionProblem(Context context, String key, String value) {
@@ -101,9 +115,7 @@ public final class LauncherHooks implements PortHooks {
         boolean gles = "gles".equals(mode) && ((gpu.equals("Mali-G51") && driver.contains("r18p0")) ||
             (gpu.equals("Mali-T830") && driver.contains("r28p0")) ||
             (gpu.startsWith("Mali-G76") && driver.contains("r26p0")));
-        boolean panvk = "vulkan-panvk".equals(mode) && "begonia".equals(android.os.Build.DEVICE) &&
-            gpu.contains("Mali-G76") && driver.contains("Mesa");
-        if (!gles && !panvk) return null;
+        if (!gles) return null;
         return "ru".equals(Launch.language(context))
             ? "Этот драйвер может показывать чёрный кадр. Выберите системный Vulkan."
             : "This driver can show a black frame. Select system Vulkan.";

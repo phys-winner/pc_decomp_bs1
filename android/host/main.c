@@ -8,6 +8,7 @@
 
 int void_modules_start(void);
 void void_files_std_init(void);
+void void_files_recover_saves(void);
 void void_texture_cache_init(const char *game);
 void void_crt_native_init(void);
 void void_bioshock_settings_register(void);
@@ -46,6 +47,7 @@ int ut3_game_main(const char *game, const char *data, const char *images, int se
     void_bioshock_render_register();
     if (!void_files_init(game, data)) return 66;
     void_files_std_init();
+    void_files_recover_saves();
     void_texture_cache_init(game);
     if (!void_modules_init(images)) return 67;
     void_crt_native_init();

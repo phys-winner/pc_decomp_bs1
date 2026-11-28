@@ -13,42 +13,75 @@ ACTIVITY = ROOT / "android/app/src/org/bioshock/port/GameActivity.java"
 
 
 class AndroidActivityTest(unittest.TestCase):
-    def test_panvk_linear_window_buffers(self):
+    def test_panvk_launcher_options(self):
         source = (ROOT / "android/app/src/org/bioshock/port/LauncherHooks.java").read_text(encoding="utf-8")
         method = touch_checks.TouchControlsTest._method(source, "static void configurePanvk(")
-        program = "public class PanvkCheck {\n" + method + r'''
+        spec = json.loads((ROOT / "android/port.json").read_text(encoding="utf-8"))
+        options = {option["key"]: option for option in spec["options"]}
+        defaults = {
+            "mesa_gralloc_linear": "1", "panvk_jm_driver": "1", "panvk_static_indices": "1",
+            "panvk_batch_queries": "1", "panvk_defer_clears": "1", "panvk_early_queries": "1",
+            "vulkan_native_r32f": "1", "vulkan_pipeline_reuse": "1", "vulkan_pipeline_warmup": "1",
+        }
+        for key, default in defaults.items():
+            self.assertEqual(options[key]["default"], default)
+            self.assertTrue(options[key]["rendererSetting"])
+        prepare_defaults = "\n".join(
+            f'        Launch.defaults.put("{key}", "{options[key]["default"]}");' for key in defaults
+        )
+        program = "import java.util.*; public class PanvkCheck {\n" + method + r'''
     static class Context { }
     static class Launch {
-        static String value;
+        static final Map<String,String> defaults=new HashMap<>();
+        static final Map<String,String> choices=new HashMap<>();
         static String option(Context context, String key) {
-            assert key.equals("mesa_gralloc_linear");
-            return value;
+            return choices.getOrDefault(key, defaults.get(key));
         }
     }
     static class android {
         static class system {
             static class ErrnoException extends Exception { }
             static class Os {
-                static String value;
+                static final Map<String,String> env=new HashMap<>();
                 static void setenv(String name, String next, boolean overwrite) {
-                    assert name.equals("MESA_GRALLOC_LINEAR") && overwrite;
-                    value = next;
+                    assert overwrite;
+                    env.put(name,next);
                 }
             }
         }
         static class util { static class Log { static void i(String tag, String message) { } } }
     }
     public static void main(String[] args) throws Exception {
+''' + prepare_defaults + r'''
         Context context = new Context();
-        for (String choice : new String[]{"0", "1"}) {
-            Launch.value = choice;
+        Map<String,String> env=android.system.Os.env;
+        configurePanvk(context, "vulkan-panvk");
+        assert env.get("MESA_GRALLOC_LINEAR").equals("1");
+        assert env.get("PORT_PANVK_OPTS").equals("0x416");
+        assert env.get("PORT_PANVK_JM").equals("1");
+        String[] keys={"panvk_static_indices","panvk_batch_queries","panvk_defer_clears","panvk_early_queries"};
+        Launch.choices.put("panvk_jm_driver","0");
+        for(String key:keys)Launch.choices.put(key,"0");
+        configurePanvk(context,"vulkan-panvk");
+        assert env.get("PORT_PANVK_OPTS").equals("0x0");
+        assert env.get("PORT_PANVK_JM").equals("0");
+        String[] masks={"0x2","0x4","0x10","0x400"};
+        for(int i=0;i<keys.length;++i) {
+            Launch.choices.put(keys[i],"1");
             configurePanvk(context, "vulkan-panvk");
-            assert android.system.Os.value.equals(choice);
-            for (String mode : new String[]{"gles", "vulkan", "vulkan-turnip", null}) {
-                android.system.Os.value = null;
-                configurePanvk(context, mode);
-                assert android.system.Os.value == null;
-            }
+            assert env.get("PORT_PANVK_OPTS").equals(masks[i]);
+            Launch.choices.put(keys[i],"0");
+        }
+        Launch.choices.put("mesa_gralloc_linear","0");
+        Launch.choices.remove("panvk_early_queries");
+        configurePanvk(context,"vulkan-panvk");
+        assert env.get("MESA_GRALLOC_LINEAR").equals("0");
+        assert env.get("PORT_PANVK_OPTS").equals("0x400");
+        assert env.get("PORT_PANVK_JM").equals("0");
+        for (String mode : new String[]{"gles", "vulkan", "vulkan-turnip", null}) {
+            env.clear();
+            configurePanvk(context, mode);
+            assert env.isEmpty();
         }
     }
 }
@@ -56,10 +89,6 @@ class AndroidActivityTest(unittest.TestCase):
         self.compile_and_run("PanvkCheck", program)
         activity = ACTIVITY.read_text(encoding="utf-8")
         self.assertLess(activity.index("LauncherHooks.configurePanvk(this, renderer)"), activity.index("launch.recordRenderer(renderer)"))
-        spec = json.loads((ROOT / "android/port.json").read_text(encoding="utf-8"))
-        option = next(o for o in spec["options"] if o["key"] == "mesa_gralloc_linear")
-        self.assertEqual(option["default"], "1")
-        self.assertTrue(option["rendererSetting"])
 
     def compile_and_run(self, name, source):
         java = Path(os.environ["JAVA_HOME"]) / "bin"

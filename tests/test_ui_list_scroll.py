@@ -7,8 +7,10 @@ no scrolling without a claimed gesture or after the menu changed. The Java side 
 for the ROWS probe flag, and only the list frames of pausePC.swf report it.
 """
 from pathlib import Path
+import os
 import re
 import subprocess
+import tempfile
 import unittest
 
 from tests.host_environment import CLANG, environment
@@ -37,6 +39,20 @@ static void void_log(const char *fmt, ...) { ++logged; strcpy(last_log, fmt); }
 #define LIST_ROW_PITCH 0.03176f
 static uint32_t list_drag_scene;
 static int list_drag_anchor = -1, list_drag_rows;
+/* PlasmiNow is a separate gesture path, covered by test_plasminow_drop.
+ * No list gesture may enter its guest-VM helpers. Keep its state idle here. */
+static struct { uint32_t scene, root, epoch; } plasmi_touch;
+static struct { uint32_t scene, root, epoch; unsigned slot; int done; } plasmi_touch_drop;
+static struct { uint32_t scene, root, epoch; int down, armed, pending; } plasmi_pointer;
+static uint32_t touch_epoch;
+typedef struct { int unused; } plasmi_guest_state;
+static uint32_t plasmi_root(uint32_t scene) { assert(0); return 0; }
+static int void_machine_is_owned(void) { assert(0); return 0; }
+static void plasmi_save(plasmi_guest_state *s) { assert(0); }
+static void plasmi_restore(const plasmi_guest_state *s) { assert(0); }
+static int plasmi_ready(uint32_t root) { assert(0); return 0; }
+static int plasmi_slot(uint32_t root) { assert(0); return -1; }
+static int plasmi_unlocked(uint32_t root, unsigned slot) { assert(0); return 0; }
 /* PRODUCTION */
 static unsigned count(const char *name) { unsigned n = 0; for (unsigned i = 0; i < call_count; ++i) n += !strcmp(calls[i], name); return n; }
 int main(void)
@@ -102,6 +118,42 @@ class UiListScrollTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("PASS list drag", result.stdout)
 
+    def test_java_rows_hover_excludes_drop(self):
+        program = r'''
+package org.bioshock.port;
+public final class ListHoverCheck {
+ static final class Sink implements UiTouchInput.Sink {
+  int kind, hovers, resets; boolean accept=true;
+  public boolean begin(float x,float y){return true;}
+  public int control(){return kind;}
+  public boolean pointer(float x,float y){return true;}
+  public boolean button(boolean down){return true;}
+  public boolean scroll(int request){assert request==UiTouchInput.HOVER;++hovers;return accept;}
+  public void reset(){++resets;}
+ }
+ public static void main(String[] args){
+  for(int kind:new int[]{UiTouchInput.TAP,UiTouchInput.TAP|UiTouchInput.ROWS,
+      UiTouchInput.TAP|UiTouchInput.ROWS|UiTouchInput.OPTION|UiTouchInput.DROP}){
+   Sink s=new Sink();s.kind=kind;UiTouchInput t=new UiTouchInput(s);
+   assert t.begin(10,10);t.move(10,50);t.poll();
+   assert s.hovers==(((kind&UiTouchInput.ROWS)!=0&&(kind&UiTouchInput.DROP)==0)?1:0);
+   assert s.resets==0;
+  }
+  Sink s=new Sink();s.kind=UiTouchInput.ROWS;s.accept=false;
+  UiTouchInput t=new UiTouchInput(s);assert !t.begin(10,10);
+  assert s.hovers==1&&s.resets==1; // A rejected list claim still cancels.
+ }
+}
+'''
+        java = Path(os.environ["JAVA_HOME"]) / "bin"
+        with tempfile.TemporaryDirectory(prefix="list-hover-java-") as tmp:
+            probe = Path(tmp) / "ListHoverCheck.java"
+            probe.write_text(program, encoding="utf8")
+            subprocess.run([java / "javac.exe", "--release", "8", "-d", tmp,
+                            ROOT / "android/app/src/org/bioshock/port/UiTouchInput.java", probe], check=True)
+            subprocess.run([java / "java.exe", "-ea", "-cp", tmp,
+                            "org.bioshock.port.ListHoverCheck"], check=True)
+
     def test_list_frames_feed_and_java_claim(self):
         source = (ROOT / "android/host/bioshock_touch.c").read_text(encoding="utf-8")
         screen = function(source, "static int touch_list_screen(")
@@ -117,7 +169,7 @@ class UiListScrollTest(unittest.TestCase):
         java = (ROOT / "android/app/src/org/bioshock/port/UiTouchInput.java").read_text(encoding="utf-8")
         self.assertRegex(java, r"TAP = 1, ROWS = 2,")
         self.assertRegex(java, r"HOVER = 64,")
-        self.assertIn("if((flags&ROWS)!=0&&!sink.scroll(HOVER))", java)
+        self.assertIn("if((flags&ROWS)!=0&&(flags&DROP)==0&&!sink.scroll(HOVER))", java)
         # The original list scripts: the three frames of pausePC.swf name these functions.
         self.assertEqual(len(re.findall(r'"(?:Down|Up)ArrowPressed"', source)), 2)
 

@@ -9,7 +9,7 @@ final class TouchInput {
     static final int PREVIOUS = 32, NEXT = 64, PAUSE = 128, SCORES = 256, MAP = 512;
     static final int BOARD = 1024, HORN = 2048, BEST = 1 << 21;
     static final int WEAPON1 = 1 << 13, HERO = 1 << 23, FEIGN = 1 << 24, COMMAND = 1 << 12;
-    /** BioShock HintButtonAlias (H) and LaunchPCWeaponSelection (Shift). */
+    /** BioShock HintButtonAlias (H) and the active weapon/plasmid radial shoulder. */
     static final int TAUNT = 1 << 26, PICKER = 1 << 27;
     /** BioShock's native key map; legacy bit names above keep the JNI mask stable. */
     static final int RELOAD = HERO, HEAL = FEIGN, HACK = 1 << 25, RESCUE = HORN,

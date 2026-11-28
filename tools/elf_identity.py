@@ -3,6 +3,8 @@ import hashlib
 import json
 import struct
 
+SHT_ANDROID_RELA = 0x60000002
+
 
 def _require(condition, message):
     if not condition:
@@ -101,7 +103,8 @@ def runtime_identity(data):
                if info >> 4 in (1, 2) and section != 0]
     jni = sorted(name for name in exports if name.startswith("Java_") or name == "JNI_OnLoad")
     _require(jni, "Game library has no JNI exports")
-    relocations = {name: _sha(elf.content(name)) for name, h in elf.sections.items() if h[2] & 2 and h[1] in (4, 9, 19)}
+    relocations = {name: _sha(elf.content(name)) for name, h in elf.sections.items()
+                   if h[2] & 2 and h[1] in (4, 9, 19, SHT_ANDROID_RELA)}
     canonical = lambda value: _sha(json.dumps(value, sort_keys=True, separators=(",", ":")).encode())
     allocated_sha = canonical(allocated)
     result = {"allocated_sha256": allocated_sha, "allocated_sections": allocated,

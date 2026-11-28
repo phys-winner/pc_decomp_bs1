@@ -253,6 +253,18 @@ static void void_bioshock_tick_entry(void)
 
 static int save_trace_active;
 
+/* QA only: BIOSHOCK_SAVE_TRACE=1 in a private profile's perf-flags.env turns on the save/stream entry
+ * probes below. They log at most a few hundred lines but ran in every session of 0.3-dev (5). */
+static int save_trace_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *value = getenv("BIOSHOCK_SAVE_TRACE");
+        enabled = value && !strcmp(value, "1");
+    }
+    return enabled;
+}
+
 void void_bioshock_save_entry(uint32_t va)
 {
     if (va == 0x10CE2670u || va == 0x10E4A8D1u || va == 0x10E58014u ||
@@ -336,7 +348,7 @@ void void_bioshock_save_entry(uint32_t va)
 #endif
     if (va == 0x10952E00u || va == 0x10978D10u || va == 0x10EC9E50u || va == 0x10953100u) {
         static unsigned calls;
-        if (calls++ < 64) {
+        if (save_trace_enabled() && calls++ < 64) {
             uint32_t path = MEM32(g_esp + 4);
             char *text = path >= 0x10000u && void_vm_readable(path, 2) ? void_wstr_utf8(path) : NULL;
             void_log("[stream-init] fn=%08X this=%08X path=%s key=%08X chunk=%08X start=%08X end=%08X",
@@ -371,18 +383,19 @@ void void_bioshock_save_entry(uint32_t va)
     }
     if (va == 0x10C65F30u) {
         static unsigned calls;
-        if (calls++ < 64) void_log("[save-thunk-entry] this=%08X archive=%08X", g_ecx, MEM32(g_esp + 4));
+        if (save_trace_enabled() && calls++ < 64) void_log("[save-thunk-entry] this=%08X archive=%08X", g_ecx, MEM32(g_esp + 4));
         return;
     }
     if (va == 0x10C61CD0u) {
         static unsigned calls;
+        if (!save_trace_enabled()) return;
         uint32_t source = MEM32(g_esp + 4);
         char *text = source >= 0x10000u && void_vm_readable(source, 2) ? void_wstr_utf8(source) : NULL;
         if (calls++ < 96) void_log("[save-event-entry] this=%08X event=%s args=%08X", g_ecx, text ? text : "?", MEM32(g_esp + 12));
         free(text);
         return;
     }
-    if (va == 0x10ACDD00u) save_trace_active = 1;
+    if (va == 0x10ACDD00u) save_trace_active = save_trace_enabled();
     if (va == 0x10ACA050u || va == 0x10AC6AF0u || va == 0x10ACB4D0u || va == 0x10AC9850u ||
         va == 0x109ABE00u || va == 0x10912BF0u || va == 0x10913760u) {
         static unsigned stage_calls;
@@ -391,11 +404,22 @@ void void_bioshock_save_entry(uint32_t va)
         return;
     }
     static unsigned calls;
+    if (!save_trace_enabled()) return;
     uint32_t offset = va == 0x1094E090u ? 20 : va == 0x10AC8510u ? 16 : 8;
     uint32_t source = MEM32(g_esp + offset);
     char *text = source >= 0x10000u && void_vm_readable(source, 2) ? void_wstr_utf8(source) : NULL;
     if (calls++ < 96) void_log("[save-direct-entry] fn=%08X source=%s", va, text ? text : "?");
     free(text);
+}
+
+/* Seam 0x1091E417 (tools/build_android.py): the save header serializer got no archive for
+ * BioshockSaveImage.PNG. The Windows error says why (file missing, listing, access). */
+void void_bioshock_thumbnail_missing(void)
+{
+    static unsigned reports;
+    if (reports++ < 4)
+        void_log("[save] BioshockSaveImage.PNG cannot be opened (Windows error %u); the save is written without a thumbnail",
+                 void_get_last_error());
 }
 
 int bioshock_sample_watch;
@@ -1820,6 +1844,18 @@ static void bioshock_console_command(const char *requested)
      * BLOOM, both toggles of the original render config) to run on F10 instead of the travel. A list
      * separated by ';' runs its next command on each F10 that reaches the console (level sweeps). */
     const char *qa_command = requested ? NULL : getenv("BIOSHOCK_QA_CONSOLE");
+    char qa_file_command[256];
+    const char *qa_file = requested ? NULL : getenv("BIOSHOCK_QA_CONSOLE_FILE");
+    if (qa_file && *qa_file && !bioshock_navigation_medical) {
+        FILE *file = fopen(qa_file, "rb");
+        if (!file) { void_log("[navigation] QA command file unavailable"); return; }
+        size_t length = fread(qa_file_command, 1, sizeof qa_file_command - 1, file);
+        fclose(file);
+        qa_file_command[length] = 0;
+        qa_file_command[strcspn(qa_file_command, "\r\n")] = 0;
+        if (!*qa_file_command) return;
+        qa_command = qa_file_command;
+    }
     static unsigned qa_next;
     unsigned qa_count = 0, qa_index = 0;
     char qa_item[256];
@@ -1872,6 +1908,16 @@ static void bioshock_console_command(const char *requested)
     uint32_t args[] = { function, params, 0 };
     uint32_t result = void_call_guest_this(process_event, controller, 3, args);
     void_log("[navigation] %s controller=%08X function=%08X result=%08X", command, controller, function, result);
+    if (qa_file && MEM32(params + 12) && MEM32(params + 16) > 0 && MEM32(params + 16) < 65536 &&
+        void_vm_readable(MEM32(params + 12), MEM32(params + 16) * 2)) {
+        char *output = void_wstr_utf8(MEM32(params + 12));
+        if (output) void_log("[navigation] QA output: %s", output);
+        free(output);
+    }
+    if (qa_file) {
+        extern void void_bioshock_flash_trace(void);
+        void_bioshock_flash_trace();  /* Existing BIOSHOCK_HUD_TRACE gates this read-only QA dump. */
+    }
     if (qa_count) {
         void_log("[navigation] QA command %u of %u", qa_index + 1, qa_count);
         ++qa_next;

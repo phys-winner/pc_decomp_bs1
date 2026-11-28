@@ -21,6 +21,8 @@ import extract_ios_controls
 
 ROOT = Path(__file__).resolve().parents[1]
 NATIVE_PROFILE_DEFAULT_SHA256 = "da5b52de385974392d025cff06252357f8c150b85098682235bdf1c0b14ffac0"
+# Deflate level of the stripped libbioshock.so entry. The extracted ELF is unchanged.
+SHIPPED_LIBRARY_COMPRESSLEVEL = 9
 
 
 def run(*args):
@@ -158,8 +160,8 @@ def main():
         parser.error("The launcher base is missing: set PORT_LAUNCHER or use the sibling launcher folder")
     launcher_inputs = launcher_sources()
     sdk = Path(os.environ.get("ANDROID_SDK_ROOT", Path.home() / "AppData/Local/Android/Sdk"))
-    tools = sdk / "build-tools/36.0.0"
-    android = sdk / "platforms/android-37.0/android.jar"
+    tools = sdk / "build-tools/37.0.0"
+    android = sdk / "platforms/android-37.2/android.jar"
     java = Path(os.environ["JAVA_HOME"]) / "bin"
     library = args.library or ROOT / "build/android/libbioshock.so"
     if not args.library:
@@ -180,7 +182,7 @@ def main():
     machine = json.loads((Path.home() / ".agents/skills/adapt-arm32-game/machine_config.json").read_text())
     signing = machine["signer"]
     signer_dir = Path(signing["dir"])
-    signer = signer_dir / signing["apksigner"]
+    signer = tools / "lib/apksigner.jar"
     certificate = signer_dir / signing["cert"]
     key = signer_dir / signing["key"]
     for required in (signer, certificate, key):
@@ -189,7 +191,8 @@ def main():
     certificate_sha = hashlib.sha256(ssl.PEM_cert_to_DER_cert(certificate.read_text())).hexdigest()
     if certificate_sha != signing["expected_cert_sha256"]:
         parser.error("Configured signing certificate SHA256 mismatch")
-    strip = sdk / "ndk/27.2.12479018/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-strip.exe"
+    ndk = Path(os.environ.get("ANDROID_NDK_HOME", sdk / "ndk/30.0.16248370"))
+    strip = ndk / "toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-strip.exe"
     shipped_library, library_receipt = stage_shipping_library(library, out.parent, strip)
     with tempfile.TemporaryDirectory(prefix="bioshock-apk-", dir=out.parent) as temporary:
         stage = Path(temporary)
@@ -241,7 +244,8 @@ def main():
         shutil.copy2(stage / "base.apk", unsigned)
         with zipfile.ZipFile(unsigned, "a", zipfile.ZIP_DEFLATED) as apk:
             apk.write(dex / "classes.dex", "classes.dex")
-            apk.write(shipped_library, "lib/arm64-v8a/libbioshock.so")
+            apk.write(shipped_library, "lib/arm64-v8a/libbioshock.so",
+                      compresslevel=SHIPPED_LIBRARY_COMPRESSLEVEL)
             for name, source in sorted(runtime.items()):
                 apk.write(source, "lib/arm64-v8a/" + name)
             apk.write(TEXCONV, textures["library"])
@@ -258,9 +262,9 @@ def main():
         run(java / "java.exe", "-jar", signer, "verify", "--verbose", out)
         run(tools / "zipalign.exe", "-c", "-P", "16", "4", out)
     with zipfile.ZipFile(out) as apk:
-        panvk = runtime["libvulkan_panfrost.so"]
-        if hashlib.sha256(apk.read(f"lib/arm64-v8a/{panvk.name}")).hexdigest() != pinned[panvk]:
-            raise ValueError("Packaged PanVK driver differs from the pinned native bundle")
+        for name in ("libvulkan_panfrost.so", "libvulkan_panfrost_jm.so"):
+            if hashlib.sha256(apk.read(f"lib/arm64-v8a/{name}")).hexdigest() != pinned[runtime[name]]:
+                raise ValueError(f"Packaged {name} differs from the pinned native bundle")
         for name, digest in ios_controls["assets"].items():
             if hashlib.sha256(apk.read(f"assets/ios/{name}")).hexdigest() != digest:
                 raise ValueError(f"Packaged iOS control asset {name} differs from the extracted original")

@@ -33,7 +33,7 @@ public class MovementInventoryCheck {
         Sink sink=new Sink();
         TouchInput input=new TouchInput(sink);
         input.configure(100,1,1,false);
-        for(int percent:new int[]{0,5,8,12,16,20,25,30,40}){
+        for(int percent:new int[]{0,5,8,12,13,16,20,25,30,40}){
             assert PortPreferences.validStickDeadZone(percent);
             input.deadZone(percent);
             input.down(1,0,0,0,true);
@@ -43,7 +43,7 @@ public class MovementInventoryCheck {
             input.move(1,100,-100);near(input.moveX(),(float)Math.sqrt(.5));near(input.moveY(),input.moveX());
             input.up(1,100,-100);
         }
-        assert !PortPreferences.validStickDeadZone(13);
+        assert !PortPreferences.validStickDeadZone(-1) && !PortPreferences.validStickDeadZone(41);
         input.deadZone(0);
         input.down(1,160,100,0,true);near(input.anchorX(),160);near(input.moveX(),0);
         input.move(1,170,100);near(input.moveX(),.1f);near(input.anchorX(),160);
@@ -79,7 +79,7 @@ public class MovementInventoryCheck {
         near((tab[0]+tab[2])/2,260);near(tab[2]-tab[0],48);
         assert tab[3]<=277 && !TouchLayout.overlaps(tab,block,8);
         InventoryBar bar=new InventoryBar();
-        bar.layout(tab,18,502,48);
+        bar.layout(tab,18,502,48,false);
         int[] items={2,1,4,8,1,44,88, 1,11, 4,44, 8,88};
         assert bar.update(items);
         assert bar.count(0)==2 && bar.currentImage(0)==4 && bar.current(0,1) && bar.activeRow()==1;
@@ -105,6 +105,17 @@ public class MovementInventoryCheck {
         bar.update(new int[]{1,0,4,0,0,44,0, 4,44});
         assert bar.up(8,x,y,1060)==null;
         bar.cancel();assert !bar.open && !bar.owns(8);
+        near(TouchLayout.inventorySize(2,1,100,1000,400),80);
+        near(TouchLayout.inventorySize(2,1,0,1000,600),96);
+        bar.layout(new float[]{30,20,110,100},18,502,80,true);
+        bar.update(items);
+        bar.open(1200);
+        assert bar.opensBelow() && bar.open;
+        near(bar.rowLeft(0),18);
+        near(bar.rowTop(0,1350),180);
+        near(bar.rowTop(1,1350),100);
+        assert bar.down(9,60,140,1350);
+        assert bar.up(9,60,140,1350).itemClass==88;
         System.out.println("PASS dead-zone choices, fixed and floating centres, visibility, swipe threshold and rate, bar geometry and selection");
     }
 }
@@ -123,7 +134,7 @@ public class MovementInventoryCheck {
 const fs=require('fs'),vm=require('vm'),assert=require('assert');
 const calls=[],focus=()=>({gotoAndStop(){}}),button=()=>({Focus:focus()});
 const panel={ColumnLeft:{},ColumnRight:{},Back:button(),Movement:button()};
-for(let i=0;i<12;i++)panel['Row'+i]={Focus:focus(),Value:{},Left:{},Right:{},Fov:{Thumb:{}}};
+for(let i=0;i<12;i++)panel['Row'+i]={Focus:focus(),Value:{},Left:{},Right:{},Slider:{Thumb:{}}};
 const root={PortPanel:panel,PortEntry:button(),PortOriginalNames:[],PortSectionPage:2,
   PortOriginalSelections:5,SubOptionsScreen1:7,SubOptionsScreen2:8,_currentframe:8,ScrollBar0:{},
   fscommand(...args){calls.push(args);},ResetList(){}};
@@ -134,8 +145,9 @@ root.UIHighlightUp();root.UIHighlightRight();assert(panel.Movement.Focus._visibl
 root.AcceptOrSelect();assert.equal(root.PortPage,6);assert.equal(root.maxSelections,4);
 assert(!panel.Movement._visible);assert.deepEqual(calls.pop(),['PortSettings','refreshMovement']);
 assert.deepEqual(Array.from(root.PortKeys),['touchStickDeadZone','touchStickVisibility','touchStaticStick']);
-assert.deepEqual(Array.from(root.PortChoices('touchStickDeadZone')),['0','5','8','12','16','20','25','30','40']);
-root.PortSet('touchStickDeadZone','0');assert.equal(panel.Row0.Value.Caption,'Dead zone: 0%');
+root.PortSet('touchStickDeadZone','0');assert.equal(panel.Row0.Slider.Caption,'Dead zone: 0%');
+root.PortSet('touchStickDeadZone','12');root.PortAdjust(0,1);
+assert.deepEqual(calls.pop(),['PortSettings','touchStickDeadZone=13']);
 root.PortSet('touchStickVisibility','1');assert(panel.Row1.Value.Caption.endsWith('While touching'));
 root.PortRussian=true;root.PortRender();assert.equal(panel.Header,'СТИК ДВИЖЕНИЯ');
 root.PortAdjust(1,1);assert.deepEqual(calls.at(-2),['PortSettings','touchStickVisibility=2']);

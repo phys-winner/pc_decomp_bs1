@@ -37,6 +37,7 @@ public class ContextGestureCheck {
         static long context=0x100000002L;
         static long nativeTouchContext(){return context;}
         static boolean nativeTouchWeapon(int a,int b,long c){return true;}
+        static void nativeRadialAim(int mode,int commit){}
         static boolean nativePointer(float x,float y,boolean down){return true;}
         static boolean nativeTouch(float a,float b,float c,float d,int held,long context){return true;}
     }
@@ -59,6 +60,7 @@ public class ContextGestureCheck {
     final UiInput uiInput=new UiInput();final ArrayList<Runnable> pending=new ArrayList<>();
     final int[] utility={-1,-1,-1},utilityIds=new int[3];
     final Runnable uiPoll=()->{},weaponHold=()->{},vitalsHold=()->{};
+    final ReloadGesture reload=new ReloadGesture();
     boolean playing=true,touchEnabled=true,editing,pieOpen,authoritative=true,centerHeld,weaponPicker,gyroActive,vitalsControl=true;
     int profile,vehicleFlags=CONTEXT_USE|CONTEXT_HACK,centerId=-1,ammoId=-1,vitalsId=-1,
         swallowed=-1,pieId=-1,pieSelected=-1,scrubId=-1,weaponId=-1,scoresId=-1,menuId=-1,
@@ -156,7 +158,8 @@ public class ContextGestureCheck {
             path = Path(temporary) / "ContextGestureCheck.java"
             path.write_text(program, encoding="utf-8")
             for command in ([java / "javac.exe", "--release", "8", "-encoding", "UTF-8", "-d", temporary,
-                             existing.touch_input_source(temporary), path],
+                             existing.touch_input_source(temporary),
+                             ROOT / "android/app/src/org/bioshock/port/ReloadGesture.java", path],
                             [java / "java.exe", "-ea", "-cp", temporary, "org.bioshock.port.ContextGestureCheck"]):
                 result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=60)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

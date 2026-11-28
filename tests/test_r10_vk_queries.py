@@ -15,8 +15,9 @@ def production_query_code(folder):
     source = (ROOT / "android/render10/r10_vulkan.c").read_text(encoding="utf-8")
     constants = [re.search(r"^#define " + name + r" \d+$", source, re.M)[0]
                  for name in ("FRAMES", "QUERY_POOL_SIZE")]
-    options = re.search(r"enum panvk_option \{[^}]+\};.*?static int panvk_opt\([^)]*\) \{[^}]+\}", source, re.S)
-    constants.append(options[0])
+    shutil.copyfile(ROOT / "android/render10/r10_panvk_options.h", folder / "r10_panvk_options.h")
+    constants.append('#include "r10_panvk_options.h"')
+    constants.append(re.search(r"static uint32_t panvk_options;\s+static int panvk_opt\([^)]*\) \{[^}]+\}", source)[0])
     (folder / "query_limits.h").write_text("\n".join(constants), encoding="utf-8")
 
     # Preserve calls to actual create/begin/end/poll/harvest logic. The fixture supplies

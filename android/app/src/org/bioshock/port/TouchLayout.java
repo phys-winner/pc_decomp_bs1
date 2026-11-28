@@ -7,9 +7,10 @@ final class TouchLayout {
     private TouchLayout() {}
     /** Stable control ids; saved custom positions use NAMES, never these numbers. */
     static final int FIRE = 0, ALT = 1, JUMP = 2, DUCK = 3, USE = 4, WEAPON = 5, BOARD = 6, MORE = 7,
-        PAUSE = 8, SCORES = 9, SETTINGS = 10, KEYBOARD = 11, MODE = 12, FIRE2 = 13, AIM = 14, RESCUE = 15, HARVEST = 16, REROLL = 17, HACK = 18, COUNT = 19;
+        PAUSE = 8, SCORES = 9, SETTINGS = 10, KEYBOARD = 11, MODE = 12, FIRE2 = 13, AIM = 14, RESCUE = 15, HARVEST = 16, REROLL = 17, HACK = 18, INVENTORY = 19, PREVIOUS = 20, NEXT = 21, COUNT = 22;
+    static final String INVENTORY_OPACITY = "touchOpacityinventory";
     static final String[] NAMES = {"fire", "alt", "jump", "duck", "use", "weapon", "board", "more",
-        "pause", "scores", "settings", "keyboard", "mode", "fire2", "aim", "rescue", "harvest", "reroll", "hack"};
+        "pause", "scores", "settings", "keyboard", "mode", "fire2", "aim", "rescue", "harvest", "reroll", "hack", "inventory", "previous", "next"};
     static final int ON_SCREEN = 1, IN_RADIAL = 2;
     static boolean validDisplay(int mode) { return mode >= 0 && mode <= (ON_SCREEN | IN_RADIAL); }
     static boolean defaultRadial(int control) {
@@ -18,7 +19,7 @@ final class TouchLayout {
     /** Anchor corners of the safe area. */
     static final int BOTTOM_RIGHT = 0, BOTTOM_LEFT = 1, TOP_LEFT = 2, TOP_RIGHT = 3;
     static final int[] CORNER = {BOTTOM_RIGHT, BOTTOM_RIGHT, BOTTOM_RIGHT, BOTTOM_RIGHT, BOTTOM_RIGHT, BOTTOM_RIGHT,
-        BOTTOM_LEFT, TOP_LEFT, TOP_LEFT, TOP_LEFT, TOP_RIGHT, TOP_RIGHT, TOP_LEFT, BOTTOM_LEFT, BOTTOM_RIGHT, BOTTOM_RIGHT, BOTTOM_RIGHT, BOTTOM_RIGHT, BOTTOM_RIGHT};
+        BOTTOM_LEFT, TOP_LEFT, TOP_LEFT, TOP_LEFT, TOP_RIGHT, TOP_RIGHT, TOP_LEFT, BOTTOM_LEFT, BOTTOM_RIGHT, BOTTOM_RIGHT, BOTTOM_RIGHT, BOTTOM_RIGHT, BOTTOM_RIGHT, BOTTOM_RIGHT, BOTTOM_RIGHT, BOTTOM_RIGHT};
     /**
      * Centres in dp from the anchor corner, and diameters. The right thumb's arc
      * holds the combat cluster: Fire in its middle, Jump below it, secondary fire
@@ -26,18 +27,18 @@ final class TouchLayout {
      * left stick, so the left thumb can shoot while the right one aims.
      * Utilities keep the top row.
      */
-    static final float[] DX = {140, 48, 140, 48, 230, 230, 58, 58, 30, 82, 34, 88, 30, 150, 320, 330, 420, 330, 320};
-    static final float[] DY = {142, 156, 50, 80, 218, 128, 196, 100, 30, 30, 34, 34, 84, 200, 142, 230, 230, 230, 230};
-    static final float[] SIZE = {92, 68, 70, 62, 62, 68, 50, 48, 44, 44, 44, 44, 44, 64, 62, 66, 66, 66, 62};
+    static final float[] DX = {140, 48, 140, 48, 230, 230, 58, 58, 30, 82, 34, 88, 30, 150, 320, 330, 420, 330, 320, 0, 330, 420};
+    static final float[] DY = {142, 156, 50, 80, 218, 128, 196, 100, 30, 30, 34, 34, 84, 200, 142, 230, 230, 230, 230, 0, 76, 76};
+    static final float[] SIZE = {92, 68, 70, 62, 62, 68, 50, 48, 44, 44, 44, 44, 44, 64, 62, 66, 66, 66, 62, 48, 62, 62};
     /** Smallest finger target, whatever the player's control size. */
     static final float MIN_DP = 44;
     static final int MAX_DP = 200;
     /** The smallest designed combat control; below its scale the floor keeps the arc. */
     static final float SMALLEST_DP = 62;
     /** Combat controls follow the thumbs in left-handed mode; utilities keep their corner. */
-    static boolean mirrored(int control) { return control <= MORE || control == FIRE2 || control >= AIM; }
+    static boolean mirrored(int control) { return control <= MORE || control == FIRE2 || (control >= AIM && control < INVENTORY) || control == PREVIOUS || control == NEXT; }
     /** Order of placement: what the thumb uses most claims its place first. */
-    static final int[] ORDER = {FIRE, JUMP, ALT, DUCK, WEAPON, USE, AIM, RESCUE, HARVEST, REROLL, HACK, FIRE2, BOARD, MORE, PAUSE, SCORES, SETTINGS, KEYBOARD, MODE};
+    static final int[] ORDER = {FIRE, JUMP, ALT, DUCK, WEAPON, USE, AIM, RESCUE, HARVEST, REROLL, HACK, PREVIOUS, NEXT, FIRE2, BOARD, MORE, PAUSE, SCORES, SETTINGS, KEYBOARD, MODE};
     /** Height of the default cluster in dp; scale is limited so it fits the safe area. */
     static final float CLUSTER_DP = 266;
 
@@ -146,6 +147,12 @@ final class TouchLayout {
             if (fits(rect, occupied, 8 * dp) && fits(rect, reserved, 8 * dp)) return rect;
         }
         return null;
+    }
+
+    static float inventorySize(float dp, float scale, int customSize, float width, float height) {
+        float preferred = dp * (customSize > 0 ? customSize : 48 * scale);
+        // Leave room for two rows on at least one side of the tab.
+        return Math.min(preferred, Math.min(width, height / 5));
     }
 
     static float stickAlpha(int visibility, boolean moving, float opacity) {

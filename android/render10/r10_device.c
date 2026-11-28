@@ -769,6 +769,19 @@ COM_METHOD(dev, RSSetState, 2)
     if (s != d->st.raster) { SET_REF(d->st.raster, s); d->st.dirty |= R10_DIRTY_RASTER; }
     return 0;
 }
+/* bioshock_render10.c. Absent when this file is linked without the game host. */
+extern int void_bioshock_expand_output_rect(const char *kind, uint32_t x, uint32_t y, uint32_t *w, uint32_t *h,
+                                           uint32_t target_w, uint32_t target_h) __attribute__((weak));
+
+static void bound_target_size(const r10_device *d, uint32_t *w, uint32_t *h)
+{
+    const r10_view *v = d->st.rtv_count ? d->st.rtv[0] : NULL;
+    *w = *h = 0;
+    if (!v || v->first_mip || !v->res) return;
+    *w = v->res->desc.width;
+    *h = v->res->desc.height;
+}
+
 COM_METHOD(dev, RSSetViewports, 3)
 {
     r10_device *d = dev();
@@ -776,6 +789,14 @@ COM_METHOD(dev, RSSetViewports, 3)
     if (n && ARG(2)) {
         r10_viewport v[16];
         memcpy(v, GPTR(ARG(2)), n * sizeof(r10_viewport));
+        if (void_bioshock_expand_output_rect && v[0].x >= 0 && v[0].y >= 0) {
+            uint32_t tw, th, w = v[0].w, h = v[0].h;
+            bound_target_size(d, &tw, &th);
+            if (void_bioshock_expand_output_rect("viewport", (uint32_t)v[0].x, (uint32_t)v[0].y, &w, &h, tw, th)) {
+                v[0].w = w;
+                v[0].h = h;
+            }
+        }
         if (n != d->st.viewports || memcmp(v, d->st.viewport, n * sizeof(r10_viewport))) {
             memcpy(d->st.viewport, v, n * sizeof(r10_viewport));
             d->st.dirty |= R10_DIRTY_VIEWPORT;
@@ -791,6 +812,14 @@ COM_METHOD(dev, RSSetScissorRects, 3)
     if (n && ARG(2)) {
         r10_rect r[16];
         memcpy(r, GPTR(ARG(2)), n * sizeof(r10_rect));
+        if (void_bioshock_expand_output_rect && r[0].l >= 0 && r[0].t >= 0 && r[0].r > r[0].l && r[0].b > r[0].t) {
+            uint32_t tw, th, w = (uint32_t)(r[0].r - r[0].l), h = (uint32_t)(r[0].b - r[0].t);
+            bound_target_size(d, &tw, &th);
+            if (void_bioshock_expand_output_rect("scissor", (uint32_t)r[0].l, (uint32_t)r[0].t, &w, &h, tw, th)) {
+                r[0].r = r[0].l + (int32_t)w;
+                r[0].b = r[0].t + (int32_t)h;
+            }
+        }
         if (n != d->st.scissors || memcmp(r, d->st.scissor, n * sizeof(r10_rect))) {
             memcpy(d->st.scissor, r, n * sizeof(r10_rect));
             d->st.dirty |= R10_DIRTY_SCISSOR;
@@ -842,7 +871,18 @@ COM_METHOD(dev, CopySubresourceRegion, 9)
     r10_resource *dst = r10_resource_from(ARG(1)), *src = r10_resource_from(ARG(6));
     if (!dst || !src) return 0;
     uint32_t box[6], *pbox = NULL;
-    if (ARG(8)) { memcpy(box, GPTR(ARG(8)), 24); pbox = box; }
+    if (ARG(8)) {
+        memcpy(box, GPTR(ARG(8)), 24);
+        pbox = box;
+        if (void_bioshock_expand_output_rect && !ARG(2) && !ARG(7) && box[3] > box[0] && box[4] > box[1] &&
+            dst->desc.width == src->desc.width && dst->desc.height == src->desc.height) {
+            uint32_t w = box[3] - box[0], h = box[4] - box[1];
+            if (void_bioshock_expand_output_rect("copy", box[0], box[1], &w, &h, dst->desc.width, dst->desc.height)) {
+                box[3] = box[0] + w;
+                box[4] = box[1] + h;
+            }
+        }
+    }
     uint32_t area[6];
     r10_texture_copy(d, dst, ARG(2), ARG(3), ARG(4), ARG(5), src, ARG(7), r10_area_copy_box(dst, ARG(2), ARG(3), ARG(4), ARG(5), src, ARG(7), pbox, area));
     return 0;

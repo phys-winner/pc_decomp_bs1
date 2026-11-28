@@ -19,14 +19,14 @@ def main():
     args = parser.parse_args()
     sdk = Path(os.environ.get("ANDROID_SDK_ROOT", Path.home() / "AppData/Local/Android/Sdk"))
     java = Path(os.environ.get("JAVA_HOME", "C:/Portable/jdk-24.0.1")) / "bin"
-    android = sdk / "platforms/android-36/android.jar"
+    android = sdk / "platforms/android-37.2/android.jar"
     out = ROOT / "build/touchqa"
     classes, dex = out / "classes", out / "dex"
     for directory in (classes, dex):
         directory.mkdir(parents=True, exist_ok=True)
     source = ROOT / "tests/touchqa/src/org/ut3/touchqa/Main.java"
     run(java / "javac.exe", "--release", "8", "-encoding", "UTF-8", "-cp", android, "-d", classes, source)
-    run(java / "java.exe", "-cp", sdk / "build-tools/36.0.0/lib/d8.jar", "com.android.tools.r8.D8",
+    run(java / "java.exe", "-cp", sdk / "build-tools/37.0.0/lib/d8.jar", "com.android.tools.r8.D8",
         "--lib", android, "--min-api", "30", "--output", dex, *sorted(classes.rglob("*.class")))
     binary = dex / "classes.dex"
     digest = hashlib.sha256(binary.read_bytes()).hexdigest()

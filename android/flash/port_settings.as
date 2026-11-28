@@ -8,7 +8,7 @@ function PortSectionKeys(Page)
    if(Page == 3) return ["graphicsSettings","controlSettings","inputSettings","gameSettings"];
    if(Page == 5) return ["physicsRate","cutsceneFps","fixScrounger","mouseRaw","cheats"];
    if(Page == 6) return ["touchStickDeadZone","touchStickVisibility","touchStaticStick"];
-   if(Page == 4) return ["touchScheme","touchWeaponBar","touchPrompts","touchUse","iosUiScale","haptic","hapticStrength","touchAimAssist"];
+   if(Page == 4) return ["touchScheme","touchWeaponBar","touchPrompts","touchUse","iosUiScale","haptic","hapticStrength","touchAimAssist","reloadDoubleTap","reloadRadial"];
    return ["touchSensitivity","touchAcceleration","touchInvertY","touchGyro","touchGyroSensitivity","touchVitals",
       "touchScale","touchOpacity","touchLeftHanded","touchMore","editLayout","resetLayout"];
 }
@@ -19,46 +19,23 @@ function PortSectionSplit(Page)
 }
 function PortChoices(Key)
 {
-   if(Key == "touchStickDeadZone") return ["0","5","8","12","16","20","25","30","40"];
    if(Key == "touchStickVisibility") return ["0","1","2"];
-   if(Key == "touchStaticStick" || Key == "touchWeaponBar") return ["0","1"];
+   if(Key == "touchStaticStick" || Key == "touchWeaponBar" || Key == "reloadDoubleTap" || Key == "reloadRadial") return ["0","1"];
    if(Key == "renderer") return ["vulkan","vulkan-turnip","vulkan-panvk","gles"];
-   if(Key == "fpsLimit")
-   {
-      var Text = _root.PortValues.fpsChoices;
-      if(Text == undefined) return ["0"];
-      // The original String prototype supports indexOf/substring, but has no split method.
-      var Choices = [];
-      var Begin = 0;
-      var End = Text.indexOf(",",Begin);
-      while(End >= 0)
-      {
-         Choices[Choices.length] = Text.substring(Begin,End);
-         Begin = End + 1;
-         End = Text.indexOf(",",Begin);
-      }
-      Choices[Choices.length] = Text.substring(Begin);
-      return Choices;
-   }
+   if(Key == "fpsLimit") return _root.PortFpsChoices;
    if(Key == "mobileShaders" || Key == "hdr" || Key == "touchAcceleration" || Key == "touchInvertY" || Key == "touchLeftHanded" || Key == "touchMore" || Key == "touchVitals" || Key == "touchEnabled" || Key == "touchUse" || Key == "touchPrompts" || Key == "cutsceneFps" || Key == "fixScrounger" || Key == "mouseRaw" || Key == "haptic" || Key == "touchAimAssist") return ["0","1"];
    if(Key == "touchScheme") return ["0","1","2","3"];
-   if(Key == "iosUiScale") return ["0.5","0.65","0.8","0.9","1","1.15","1.3","1.5","1.75","2"];
-   if(Key == "hapticStrength") return ["0","0.25","0.5","0.75","1"];
    if(Key == "touchGyro") return ["0","1","2","3","4"];
    if(Key == "renderScale") return _root.PortRenderScales ? _root.PortRenderScales : ["50","60","70","80","90","100"];
    if(Key == "physicsRate") return ["30","60"];
    if(Key == "cheats") return ["0","1"];
    if(Key == "anisotropy") return ["0","4","8","16"];
    if(Key == "upscaler") return ["0","1"];
-   if(Key == "uiScale") return ["1","1.1","1.2","1.3","1.4","1.5"];
-   if(Key == "touchScale") return ["0.65","0.8","0.9","1","1.1","1.2","1.4","1.6"];
-   if(Key == "touchOpacity") return ["0.2","0.35","0.5","0.65","0.8","1"];
-   if(Key == "touchGyroSensitivity") return ["0.1","0.25","0.5","0.75","1","1.5","2","3","4","5"];
-   return ["0.04","0.06","0.1","0.15","0.22","0.3","0.4","0.6","0.8","1","1.5","2","3"];
+   return [];
 }
 function PortCaption(Key)
 {
-   var Value = _root.PortValues[Key];
+   var Value = _root.PortSliderValue(Key);
    if(Key == "touchStickDeadZone")
       return _root.PortText("Dead zone: ","Мёртвая зона: ") + (isNaN(Number(Value)) ? 12 : Math.round(Number(Value))) + "%";
    if(Key == "touchStickVisibility")
@@ -67,8 +44,11 @@ function PortCaption(Key)
             _root.PortText("While touching","При касании")));
    if(Key == "touchStaticStick") return _root.PortText("Fixed stick: ","Фиксированный стик: ") + _root.PortBoolean(Value);
    if(Key == "touchWeaponBar") return _root.PortText("Weapon selection: ","Выбор оружия: ") + _root.PortBoolean(Value);
+   if(Key == "reloadDoubleTap") return _root.PortText("Double-tap reload: switch: ","Двойное касание: смена: ") + _root.PortBoolean(Value);
+   if(Key == "reloadRadial") return _root.PortText("Hold reload: radial: ","Удержание: колесо: ") + _root.PortBoolean(Value);
+   if(Key == "hapticStrength") return _root.PortText("Vibration strength: ","Сила вибрации: ") + _root.PortPercent(Value);
    // This player's AS1 equality also holds for "0" == undefined: a "0" value reads as "..." here.
-   if(Value == undefined) Value = "...";
+   if(Value == undefined && !_root.PortSliderSpec(Key) && !_root.PortIndexedSlider(Key)) Value = "...";
    if(Key == "renderer") return _root.PortText("Renderer: ","Рендер: ") + (Value == "gles" ? "OpenGL ES" : (Value == "vulkan" ? "Vulkan" : (Value == "vulkan-turnip" ? "Vulkan (Turnip)" : (Value == "vulkan-panvk" ? "Vulkan (PanVK)" : Value))));
    if(Key == "fpsLimit") return _root.PortText("FPS limit: ","Ограничение FPS: ") + (Number(Value) == 0 ? _root.PortText("Display refresh rate","Частота дисплея") : Math.round(Number(Value) * 2) / 2);
    if(Key == "renderScale") return _root.PortText("Render size: ","Размер рендера: ") +
@@ -110,7 +90,6 @@ function PortCaption(Key)
    }
    if(Key == "iosUiScale") return _root.PortText("iOS interface scale: ","Масштаб интерфейса iOS: ") + _root.PortPercent(Value);
    if(Key == "haptic") return _root.PortText("Vibration: ","Вибрация: ") + _root.PortBoolean(Value);
-   if(Key == "hapticStrength") return _root.PortText("Vibration strength: ","Сила вибрации: ") + _root.PortPercent(Value);
    if(Key == "touchAimAssist") return _root.PortText("Touch aim assist: ","Помощь в прицеливании: ") + _root.PortBoolean(Value);
    if(Key == "touchVitals" || Key == "touchEnabled" || Key == "touchUse" || Key == "touchPrompts") return _root.PortText("Health gauge: ","Шкала здоровья: ") + _root.PortBoolean(Value);
    if(Key == "editLayout") return _root.PortText("Configure buttons...","Настроить кнопки...");
@@ -127,6 +106,20 @@ function PortBoolean(Value)
 function PortSet(Key, Value)
 {
    _root.PortValues[Key] = Value;
+   if(Key == "fpsChoices")
+   {
+      // The embedded player lacks String.split. Only parse an acknowledged value.
+      var Choices = [];
+      var Begin = 0;
+      while(Begin < Value.length)
+      {
+         var End = Value.indexOf(",",Begin);
+         if(End < Begin) End = Value.length;
+         Choices[Choices.length] = Value.substring(Begin,End);
+         Begin = End + 1;
+      }
+      _root.PortFpsChoices = Choices.length > 0 ? Choices : ["0"];
+   }
    _root.PortRender();
 }
 function PortEntryCaption()
@@ -142,6 +135,7 @@ function PortLayout()
 {
    var Keys = _root.PortKeys;
    var Split = _root.PortSectionSplit(_root.PortPage);
+   var Mask = 0;
    for(var Row = 0; Row < 12; Row++)
    {
       // Full paths only: this player loses clips kept in local variables.
@@ -151,11 +145,12 @@ function PortLayout()
          _root.PortPanel["Row" + Row]._x = -16384;
          continue;
       }
-      if(Row == 3 || Row == 7)
-      {
-         _root.PortPanel["Row" + Row].Value._x = _root.PortPage == 1 ? -16384 : 0;
-         _root.PortPanel["Row" + Row].Fov._x = _root.PortPage == 1 ? 0 : -16384;
-      }
+      var Slider = _root.PortSliderSpec(Keys[Row]) || _root.PortIndexedSlider(Keys[Row]);
+      _root.PortPanel["Row" + Row].Value._x = Slider ? -16384 : 0;
+      _root.PortPanel["Row" + Row].Left._x = Slider ? -16384 : -190;
+      _root.PortPanel["Row" + Row].Right._x = Slider ? -16384 : 190;
+      _root.PortPanel["Row" + Row].Slider._x = Slider ? 0 : -16384;
+      if(Slider) Mask |= 1 << Row;
       if(!Split)
       {
          _root.PortPanel["Row" + Row]._x = 640;
@@ -172,6 +167,7 @@ function PortLayout()
          _root.PortPanel["Row" + Row]._y = 312 + (Row - Split) * 56;
       }
    }
+   _root.PortSliderMask = Mask;
    _root.PortPanel.ColumnLeft._visible = Split > 0;
    _root.PortPanel.ColumnRight._visible = Split > 0;
    if(_root.PortPanel.Movement)
@@ -195,15 +191,16 @@ function PortRender()
    if(_root.selectorPos < -1 || _root.selectorPos >= _root.maxSelections) _root.selectorPos = -1;
    for(var Row = 0; Row < 12; Row++)
    {
-      _root.PortPanel["Row" + Row].Value.Caption = Row < Keys.length ? _root.PortCaption(Keys[Row]) : "";
-      if(_root.PortPage == 1 && (Row == 3 || Row == 7))
+      if(Row < Keys.length)
       {
-         _root.PortPanel["Row" + Row].Fov.Caption = _root.PortCaption(Keys[Row]);
-         var Low = Row == 3 ? 55 : 40;
-         var High = Row == 3 ? 120 : 100;
-         var Value = _root.PortValues[Keys[Row]];
-         if(Value == undefined) Value = Row == 3 ? 75 : 60;
-         _root.PortPanel["Row" + Row].Fov.Thumb._x = -126 + (Number(Value) - Low) * 252 / (High - Low);
+         var Key = Keys[Row];
+         var Caption = _root.PortCaption(Key);
+         if(_root.PortSliderSpec(Key) || _root.PortIndexedSlider(Key))
+         {
+            _root.PortPanel["Row" + Row].Slider.Caption = Caption;
+            _root.PortPanel["Row" + Row].Slider.Thumb._x = -126 + 252 * _root.PortSliderFraction(Key);
+         }
+         else _root.PortPanel["Row" + Row].Value.Caption = Caption;
       }
       // The left clip mirrors the glyph supported by the original text renderer.
       _root.PortPanel["Row" + Row].Left.Caption = ">";
@@ -283,7 +280,7 @@ function PortOpenMovement()
 }
 function PortFocus(Row, PointerTarget)
 {
-   if(!_root.PortPage || Row < -1 || Row > _root.PortKeys.length) return;
+   if(!_root.PortPage || _root.PortSliderRow >= 0 || Row < -1 || Row > _root.PortKeys.length) return;
    _root.PortMovementFocused = false;
    _root.selectorPos = Row;
    _root.PortPointerTarget = PointerTarget;
@@ -303,45 +300,112 @@ function PortBlur(PointerTarget)
 {
    if(_root.PortPointerTarget == PointerTarget) _root.PortFocus(-1);
 }
-function PortFovPress(Row)
+// Integer units keep the new decimal steps exact. A saved value is used at
+// its original precision until the player moves the slider.
+function PortSliderSpec(Key)
 {
-   if(_root.PortPage != 1) return;
-   _root.PortFovRow = Row;
-   _root.PortFocus(Row, Row * 3);
-   _root.PortFovTrack();
+   return _root.PortSliderSpecs[Key];
 }
-function PortFovTrack()
+function PortIndexedSlider(Key)
 {
-   var Row = _root.PortFovRow;
-   if(Row < 0) return;
-   var T = (_root._xmouse - _root.PortPanel["Row" + Row]._x + 126) / 252;
-   if(T < 0) T = 0;
-   if(T > 1) T = 1;
-   _root.PortValues[_root.PortKeys[Row]] = Row == 3 ? 55 + Math.round(T * 65) : 40 + Math.round(T * 60);
+   return Key == "fpsLimit" || Key == "renderScale" || Key == "anisotropy" || Key == "physicsRate";
 }
-function PortFovRelease()
+function PortSliderValue(Key)
 {
-   var Row = _root.PortFovRow;
-   if(Row < 0) return;
-   _root.PortFovTrack();
-   _root.PortFovRow = -1;
+   if(_root.PortSliderRow >= 0 && _root.PortKeys[_root.PortSliderRow] == Key)
+      return _root.PortSliderPreview;
+   var Value = _root.PortValues[Key];
+   var NumberValue = Number(Value);
+   if(String(Value) != "Undefined" && String(Value) != "undefined" && !isNaN(NumberValue))
+   {
+      if(Key == "renderScale" && _root.PortRenderScales && _root.PortRenderScales.length > 0)
+         return _root.PortRenderScales[_root.PortRenderIndex(Value)];
+      return Value;
+   }
+   var Spec = _root.PortSliderSpec(Key);
+   if(Spec) return Spec[3] / Spec[2];
+   if(_root.PortIndexedSlider(Key)) return Key == "renderScale" ? 100 : Key == "physicsRate" ? 30 : 0;
+   return Value;
+}
+function PortSliderIndex(Choices, Value)
+{
+   // Keep progress independent of the embedded player's arithmetic helpers.
+   var Index = 0;
+   while(Index < Choices.length - 1 && Number(Choices[Index]) < Value) Index++;
+   if(Index > 0 && Value - Number(Choices[Index - 1]) <= Number(Choices[Index]) - Value) return Index - 1;
+   return Index;
+}
+function PortSliderFraction(Key)
+{
+   var Value = Number(_root.PortSliderValue(Key));
+   var Spec = _root.PortSliderSpec(Key);
+   if(Spec) return Math.max(0,Math.min(1,(Value * Spec[2] - Spec[0]) / (Spec[1] - Spec[0])));
+   var Choices = _root.PortChoices(Key);
+   return _root.PortSliderIndex(Choices,Value) / Math.max(1,Choices.length - 1);
+}
+function PortSliderPress(Row)
+{
+   if(!_root.PortPage || Row >= _root.PortKeys.length) return;
    var Key = _root.PortKeys[Row];
-   fscommand("PortSettings",Key + "=" + _root.PortValues[Key]);
+   if(!_root.PortSliderSpec(Key) && !_root.PortIndexedSlider(Key)) return;
+   _root.PortFocus(Row,Row * 3);
+   _root.PortSliderPreview = _root.PortSliderValue(Key);
+   _root.PortSliderRow = Row;
+   _root.PortSliderTrack();
+   _root.PortRender();
+}
+function PortSliderTrack()
+{
+   var Row = _root.PortSliderRow;
+   if(Row < 0) return;
+   var T = Math.max(0,Math.min(1,(_root._xmouse - _root.PortPanel["Row" + Row]._x + 126) / 252));
+   if(isNaN(T)) return;
+   var Key = _root.PortKeys[Row];
+   var Spec = _root.PortSliderSpec(Key);
+   if(Spec) _root.PortSliderPreview = (Spec[0] + Math.round(T * (Spec[1] - Spec[0]))) / Spec[2];
+   else
+   {
+      var Choices = _root.PortChoices(Key);
+      _root.PortSliderPreview = Choices[Math.round(T * (Choices.length - 1))];
+   }
+}
+function PortSliderCommit(Key, Value)
+{
+   if(!isNaN(Number(Value)) && Number(Value) != Number(_root.PortSliderValue(Key)))
+      fscommand("PortSettings",Key + "=" + Value);
+}
+function PortSliderRelease()
+{
+   var Row = _root.PortSliderRow;
+   if(Row < 0) return;
+   _root.PortSliderTrack();
+   _root.PortSliderRow = -1;
+   _root.PortSliderCommit(_root.PortKeys[Row],_root.PortSliderPreview);
+   _root.PortRender();
+}
+function PortSliderStep(Key, Direction)
+{
+   var Value = Number(_root.PortSliderValue(Key));
+   var Spec = _root.PortSliderSpec(Key);
+   if(Spec)
+   {
+      var Units = Value * Spec[2];
+      var Step = Direction > 0 ? Math.floor(Units + .000001) + 1 : Math.ceil(Units - .000001) - 1;
+      _root.PortSliderCommit(Key,Math.max(Spec[0],Math.min(Spec[1],Step)) / Spec[2]);
+      return;
+   }
+   var Choices = _root.PortChoices(Key);
+   var Index = _root.PortSliderIndex(Choices,Value) + Direction;
+   _root.PortSliderCommit(Key,Choices[Math.max(0,Math.min(Choices.length - 1,Index))]);
 }
 function PortAdjust(Row, Direction)
 {
    if(!_root.PortPage) return;
    var Key = _root.PortKeys[Row];
-   if(Key == "playerFov" || Key == "weaponFov")
+   if(_root.PortSliderRow >= 0) return;
+   if(_root.PortSliderSpec(Key) || _root.PortIndexedSlider(Key))
    {
-      var Low = Key == "playerFov" ? 55 : 40;
-      var High = Key == "playerFov" ? 120 : 100;
-      var Value = _root.PortValues[Key];
-      if(Value == undefined) Value = Key == "playerFov" ? 75 : 60;
-      Value = Number(Value) + Direction;
-      if(Value < Low) Value = Low;
-      if(Value > High) Value = High;
-      fscommand("PortSettings",Key + "=" + Value);
+      _root.PortSliderStep(Key,Direction);
       return;
    }
    if(Key == "graphicsSettings" || Key == "controlSettings" || Key == "inputSettings" || Key == "gameSettings")
@@ -381,12 +445,12 @@ function PortAdjust(Row, Direction)
       _root.PortText("Original: a re-roll can delete items, Langford's safe included.","Оригинал: повторный обыск может удалить предметы, и в сейфе Лэнгфорда.");
    if(Key == "cutsceneFps") _root.PortStatus = _root.PortText("Above 60 FPS the original cutscenes can be misframed.","Выше 60 FPS оригинальные ролики могут сбиваться в кадре.");
    if(Key == "mouseRaw") _root.PortStatus = _root.PortText("For a connected mouse; turning it off applies from the next level.","Для подключенной мыши; выключение — со следующего уровня.");
-   if(Key == "touchStickDeadZone") _root.PortStatus = _root.PortText("Minimum stick travel before walking starts.",
-      "Расстояние, на которое нужно сдвинуть стик, чтобы начать движение.");
    if(Key == "touchStickVisibility") _root.PortStatus = _root.PortText("The stick works even when hidden.",
       "Стик работает, даже когда скрыт.");
    if(Key == "touchStaticStick") _root.PortStatus = _root.PortText("Turn off to start the stick where you touch.",
       "Если выключить, центр стика будет в точке касания.");
+   if(Key == "reloadDoubleTap") _root.PortStatus = _root.PortText("A quick second tap switches weapon and plasmid, like the switch button. One tap still reloads.",
+      "Быстрое второе касание переключает оружие и плазмид, как кнопка смены. Одно касание перезаряжает.");
    if(Key == "touchWeaponBar") _root.PortStatus = _root.PortText("Port controls: the bottom tab chooses a weapon or plasmid.",
       "Режим «Порт»: вкладка внизу экрана открывает выбор оружия и плазмидов.");
    fscommand("PortSettings",Key + "=" + Choices[Position]);
@@ -394,7 +458,8 @@ function PortAdjust(Row, Direction)
 }
 function PortShow(Page)
 {
-   _root.PortFovRow = -1;
+   _root.PortSliderRow = -1;
+   _root.PortSliderMask = 0;
    _root.PortPointerTarget = undefined;
    _root.PortMovementFocused = false;
    _root.PortPage = Page;
@@ -432,12 +497,17 @@ function AcceptOrSelect()
    }
    if(_root.selectorPos < 0) return;
    if(_root.PortMovementFocused) { _root.PortOpenMovement(); return; }
-   if(_root.selectorPos < _root.PortKeys.length) _root.PortAdjust(_root.selectorPos,1);
-   else _root.CancelOrExit();
+   if(_root.selectorPos == _root.PortKeys.length) _root.CancelOrExit();
+   else
+   {
+      var Key = _root.PortKeys[_root.selectorPos];
+      if(!_root.PortSliderSpec(Key) && !_root.PortIndexedSlider(Key)) _root.PortAdjust(_root.selectorPos,1);
+   }
 }
 function CancelOrExit()
 {
    if(!_root.PortPage) { _root.PortOriginal_CancelOrExit(); return; }
+   _root.PortSliderRow = -1;
    fscommand("TriggerEffectEvent","Event=UIFrontEndBack, Tag=");
    if(_root.PortPage == 6) { _root.PortOpenSection(_root.PortMovementParent); return; }
    if(_root.PortFromAdditional)
@@ -481,11 +551,23 @@ function OnEnterFrame()
 {
    if(_root.PortMenuLayout) _root.PortMenuLayout();
    _root.PortStockGraphicsFocus();
-   if(_root.PortFovRow >= 0) _root.PortFovTrack();
+   if(_root.PortSliderRow >= 0) _root.PortSliderTrack();
    _root.PortRender();
    if(!_root.PortPage) _root.PortOriginal_OnEnterFrame();
 }
+_root.PortSliderSpecs = new Object();
+_root.PortSliderSpecs.playerFov = [55,120,1,75];
+_root.PortSliderSpecs.weaponFov = [40,100,1,60];
+_root.PortSliderSpecs.uiScale = [100,150,100,100];
+_root.PortSliderSpecs.touchSensitivity = [4,300,100,22];
+_root.PortSliderSpecs.touchGyroSensitivity = [10,500,100,100];
+_root.PortSliderSpecs.touchScale = [65,160,100,100];
+_root.PortSliderSpecs.touchOpacity = [20,100,100,65];
+_root.PortSliderSpecs.iosUiScale = [50,200,100,100];
+_root.PortSliderSpecs.hapticStrength = [0,100,100,100];
+_root.PortSliderSpecs.touchStickDeadZone = [0,40,1,12];
 _root.PortValues = new Object();
+_root.PortFpsChoices = ["0"];
 _root.PortPage = 0;
 _root.PortSectionFrame = _root._currentframe;
 _root.PortEntry.Caption = _root.PortEntryCaption();

@@ -88,7 +88,7 @@ _Noreturn void void_fatal(const char *format,...);
 const fs=require('fs'),vm=require('vm'),assert=require('assert');
 const source="String.prototype.split=function(){throw new Error('unsupported original String.split');};\n"+fs.readFileSync(process.argv[1],'utf8');
 const calls=[];
-function panel(){const p={};for(let i=0;i<12;i++)p['Row'+i]={Focus:{gotoAndStop(){}},Value:{},Left:{},Right:{},Fov:{Thumb:{}}};
+function panel(){const p={};for(let i=0;i<12;i++)p['Row'+i]={Focus:{gotoAndStop(){}},Value:{},Left:{},Right:{},Slider:{Thumb:{}}};
     p.Back={Focus:{gotoAndStop(){}}};p.ColumnLeft={};p.ColumnRight={};return p;}
 function footer(){return {Focus:{gotoAndStop(){}}};}
 const root={PortRussian:true,PortBack:footer(),PortOriginalNames:['OriginalOption'],OriginalOption:{},PortEntry:footer(),
@@ -102,6 +102,7 @@ const root={PortRussian:true,PortBack:footer(),PortOriginalNames:['OriginalOptio
 root._root=root;
 vm.runInNewContext(source,root);
 vm.runInNewContext(process.argv[2],root);
+assert.deepEqual(Array.from(root.PortChoices('fpsLimit')),['0']);
 root.PortPadUp();root.PortRender();assert.equal(root.selectorPos,14);assert(root.PortEntry.Focus._visible);
 root.PortPadAccept();assert.equal(root.PortPage,1);
 root.CancelOrExit();assert.equal(root.PortPage,0);
@@ -143,8 +144,8 @@ assert.equal(root.PortPanel.Row0._x,410);assert.equal(root.PortPanel.Row4._y,312
 assert.equal(root.PortPanel.Row3._y,480);assert.equal(root.PortPanel.Row7._y,480);assert.equal(root.PortPanel.Row7._visible,true);
 assert.equal(root.PortPanel.ColumnLeft._visible,true);
 root.PortSet('renderer','dxvk-turnip');root.PortSet('fpsChoices','0,60,90,120');root.PortSet('fpsLimit','0.0');root.PortSet('uiScale','1.5');
-assert.equal(root.PortPanel.Row0.Value.Caption,'Ограничение FPS: Частота дисплея');
-assert.equal(root.PortPanel.Row2.Value.Caption,'Масштаб интерфейса: 150%');
+assert.equal(root.PortPanel.Row0.Slider.Caption,'Ограничение FPS: Частота дисплея');
+assert.equal(root.PortPanel.Row2.Slider.Caption,'Масштаб интерфейса: 150%');
 root.PortSet('hdr','1');assert.equal(root.PortPanel.Row1.Value.Caption,'HDR-рендеринг: Вкл.');
 root.PortAdjust(1,1);assert.deepEqual(calls.slice(-2)[0],['PortSettings','hdr=0']);
 assert(root.PortStatus.includes('Без HDR'));root.PortRender();assert(root.PortPanel.Status.includes('дымки'));
@@ -155,28 +156,32 @@ assert.equal(root.PortPanel.Row0.Left.Caption,'>');assert.equal(root.PortPanel.R
 assert.equal(root.PortPanel.Header,'ДОПОЛНИТЕЛЬНЫЕ НАСТРОЙКИ ГРАФИКИ');assert(root.PortPanel.Status.includes('перезапуска'));
 assert.equal(root.PortPanel.Back.Caption,'Назад');
 root.PortEntry.Caption='';root.PortPanel.Header='';root.PortPanel.Status='';root.PortPanel.Back.Caption='';
-root.PortPanel.Row0.Value.Caption='';root.PortPanel.Row0.Left.Caption='';root.PortPanel.Row0.Right.Caption='';
+root.PortPanel.Row0.Slider.Caption='';root.PortPanel.Row0.Left.Caption='';root.PortPanel.Row0.Right.Caption='';
 root.OnEnterFrame();assert.equal(root.PortEntry.Caption,'Дополнительно...');
 assert.equal(root.PortPanel.Header,'ДОПОЛНИТЕЛЬНЫЕ НАСТРОЙКИ ГРАФИКИ');assert.equal(root.PortPanel.Back.Caption,'Назад');
-assert.equal(root.PortPanel.Row0.Value.Caption,'Ограничение FPS: Частота дисплея');
+assert.equal(root.PortPanel.Row0.Slider.Caption,'Ограничение FPS: Частота дисплея');
 assert(root.PortCaption('fpsLimit').includes('Частота дисплея'));
 assert(!Array.from(root.PortKeys).includes('renderer'));
-root.PortAdjust(0,-1);assert.deepEqual(calls.slice(-2)[0],['PortSettings','fpsLimit=120']);root.PortSet('fpsLimit','120.00001');assert.equal(root.PortCaption('fpsLimit'),'Ограничение FPS: 120');root.PortSet('fpsLimit','0.0');
+idleCalls=calls.length;root.PortAdjust(0,-1);assert.equal(calls.length,idleCalls);root.PortSet('fpsLimit','120.00001');assert.equal(root.PortCaption('fpsLimit'),'Ограничение FPS: 120');root.PortSet('fpsLimit','0.0');
 const exactRates=['0','29.97003','37.5','45.0','59.94006','90.0','120.00001'];
 root.PortSet('fpsChoices',exactRates.join(','));
 root.PortSet('fpsLimit','29.97003');assert.equal(root.PortCaption('fpsLimit'),'Ограничение FPS: 30');
 root.PortSet('fpsLimit','37.5');assert.equal(root.PortCaption('fpsLimit'),'Ограничение FPS: 37.5');
 assert.deepEqual(Array.from(root.PortChoices('fpsLimit')),exactRates);
 for(let i=0;i<exactRates.length;i++){
-    root.PortSet('fpsLimit',exactRates[i]);root.PortAdjust(0,1);
-    assert.deepEqual(calls.slice(-2)[0],['PortSettings','fpsLimit='+exactRates[(i+1)%exactRates.length]]);
-    root.PortAdjust(0,-1);assert.deepEqual(calls.slice(-2)[0],['PortSettings','fpsLimit='+exactRates[(i+exactRates.length-1)%exactRates.length]]);
+    root.PortSet('fpsLimit',exactRates[i]);
+    for(const step of [-1,1]){
+        const count=calls.length;root.PortAdjust(0,step);
+        const next=i+step;
+        if(next<0||next>=exactRates.length)assert.equal(calls.length,count);
+        else assert.deepEqual(calls.pop(),['PortSettings','fpsLimit='+exactRates[next]]);
+    }
 }
-root.PortSet('fpsChoices','0');root.PortSet('fpsLimit','0.0');root.PortAdjust(0,1);
-assert.deepEqual(calls.slice(-2)[0],['PortSettings','fpsLimit=0']);
-delete root.PortValues.fpsChoices;assert.deepEqual(Array.from(root.PortChoices('fpsLimit')),['0']);
-root.PortAdjust(2,1);assert.deepEqual(calls.slice(-2)[0],['PortSettings','uiScale=1']);
-root.PortAdjust(2,-1);assert.deepEqual(calls.slice(-2)[0],['PortSettings','uiScale=1.4']);
+root.PortSet('fpsChoices','0');root.PortSet('fpsLimit','0.0');idleCalls=calls.length;
+root.PortAdjust(0,1);assert.equal(calls.length,idleCalls);
+root.PortSet('fpsChoices','');assert.deepEqual(Array.from(root.PortChoices('fpsLimit')),['0']);
+root.PortAdjust(2,1);assert.equal(calls.length,idleCalls);
+root.PortAdjust(2,-1);assert.deepEqual(calls.pop(),['PortSettings','uiScale=1.49']);
 root.selectorPos=8;root.AcceptOrSelect();assert.deepEqual(calls.pop(),['TriggerEffectEvent','Event=UIFrontEndBack, Tag=']);
 assert.equal(root.PortPage,0);assert.equal(root.maxSelections,15);
 assert(root.OriginalOption._visible && !root.PortPanel._visible && root.PortEntry._visible);
@@ -201,7 +206,21 @@ assert.equal(root.PortPanel.ColumnLeft.Caption,'ОБЗОР');assert.equal(root.P
 assert.equal(root.PortPanel.Header,'СЕНСОРНОЕ УПРАВЛЕНИЕ');
 root._currentframe=7;root.UIHighlightUp();assert.deepEqual(calls.pop(),['originalUp']);
 root.UIHighlightDown();assert.deepEqual(calls.pop(),['originalDown']);root._currentframe=8;
-root.PortSet('touchSensitivity','0.3');root.PortAdjust(0,-1);assert.deepEqual(calls.slice(-2)[0],['PortSettings','touchSensitivity=0.22']);
+assert.equal(root.PortSliderMask,(1<<0)|(1<<4)|(1<<6)|(1<<7));
+root.PortSet('touchSensitivity','0.3');root.PortAdjust(0,-1);assert.deepEqual(calls.pop(),['PortSettings','touchSensitivity=0.29']);
+root.PortSet('touchSensitivity','0.2375');
+assert.equal(root.PortPanel.Row0.Slider.Caption,'Чувствительность: 0.2375');
+root.PortFocus(0,0);root.UIHighlightRight();assert.deepEqual(calls.pop(),['PortSettings','touchSensitivity=0.24']);
+root.UIHighlightLeft();assert.deepEqual(calls.pop(),['PortSettings','touchSensitivity=0.23']);
+idleCalls=calls.length;root.AcceptOrSelect();assert.equal(calls.length,idleCalls);
+root._xmouse=284;root.PortSliderPress(0);root._xmouse=536;root.OnEnterFrame();
+assert.equal(root.PortPanel.Row0.Slider.Caption,'Чувствительность: 3');
+assert.equal(calls.length,idleCalls);assert.equal(root.PortValues.touchSensitivity,'0.2375');
+root.PortBlur(0);assert.equal(root.PortSliderRow,0);
+root.PortSliderRelease();assert.deepEqual(calls.pop(),['PortSettings','touchSensitivity=3']);
+root.PortSliderRelease();assert.equal(calls.length,idleCalls);
+root._xmouse=410;root.PortSliderPress(0);root.PortSliderRelease();
+assert.deepEqual(calls.pop(),['PortSettings','touchSensitivity=1.52']);
 root.PortSet('touchGyro','1');assert(root.PortCaption('touchGyro').includes('При огне'));
 for(const value of [undefined,0,'0','0.0']){
     root.PortSet('touchGyro',value);assert.equal(root.PortCaption('touchGyro'),'Гироскоп: Выкл.');
@@ -209,7 +228,7 @@ for(const value of [undefined,0,'0','0.0']){
 for(const value of [2,'2','2.0']){
     root.PortSet('touchGyro',value);assert.equal(root.PortCaption('touchGyro'),'Гироскоп: Всегда');
 }
-root.PortSet('touchScale','1.2');assert.equal(root.PortPanel.Row6.Value.Caption,'Размер: 120%');
+root.PortSet('touchScale','1.2');assert.equal(root.PortPanel.Row6.Slider.Caption,'Размер: 120%');
 root.PortSet('touchVitals','1');assert.equal(root.PortPanel.Row5.Value.Caption,'Шкала здоровья: Вкл.');
 root.PortSet('touchMore','0');assert.equal(root.PortPanel.Row9.Value.Caption,'Кнопка Еще: Выкл.');
 root.PortAdjust(9,1);assert.deepEqual(calls.slice(-2)[0],['PortSettings','touchMore=1']);
@@ -234,10 +253,10 @@ root.PortAdjust(0,1);root.PortAdjust(1,1);root.PortAdjust(2,1);root.PortAdjust(3
 root.PortShow(5);assert.deepEqual(Array.from(root.PortKeys),['physicsRate','cutsceneFps','fixScrounger','mouseRaw','cheats']);
 assert.equal(root.PortPanel.Header,'ИГРА И ИСПРАВЛЕНИЯ');assert(root.PortPanel.Status.includes('60 Гц'));
 assert.equal(root.PortPanel.Row0._x,640);assert.equal(root.PortPanel.Row3._y,510);assert.equal(root.PortPanel.Row4._visible,true);
-root.PortSet('physicsRate','30');assert.equal(root.PortPanel.Row0.Value.Caption,'Физика: 30 Гц (оригинал)');
-root.PortAdjust(0,1);assert.deepEqual(calls.slice(-2)[0],['PortSettings','physicsRate=60']);
+root.PortSet('physicsRate','30');assert.equal(root.PortPanel.Row0.Slider.Caption,'Физика: 30 Гц (оригинал)');
+root.PortAdjust(0,1);assert.deepEqual(calls.pop(),['PortSettings','physicsRate=60']);
 root.PortSet('physicsRate','60');assert.equal(root.PortCaption('physicsRate'),'Физика: 60 Гц');
-root.PortAdjust(0,1);assert.deepEqual(calls.slice(-2)[0],['PortSettings','physicsRate=30']);
+idleCalls=calls.length;root.PortAdjust(0,1);assert.equal(calls.length,idleCalls);
 root.PortSet('cutsceneFps','1');assert.equal(root.PortPanel.Row1.Value.Caption,'Ролики до 60 FPS: Вкл.');
 root.PortAdjust(1,1);assert.deepEqual(calls.slice(-2)[0],['PortSettings','cutsceneFps=0']);
 root.PortSet('fixScrounger','1');assert.equal(root.PortCaption('fixScrounger'),'Защита предметов: Вкл.');
@@ -246,7 +265,11 @@ root.PortSet('mouseRaw','0');assert.equal(root.PortCaption('mouseRaw'),'Мышь
 root.PortAdjust(3,-1);assert.deepEqual(calls.slice(-2)[0],['PortSettings','mouseRaw=1']);
 root.PortSet('cheats','0');root.PortAdjust(4,1);assert.deepEqual(calls.slice(-2)[0],['PortSettings','cheats=1']);
 root.PortRussian=false;assert.equal(root.PortCaption('physicsRate'),'Physics: 60 Hz');root.PortRussian=true;
-root.PortShow(4);assert.deepEqual(Array.from(root.PortKeys),['touchScheme','touchWeaponBar','touchPrompts','touchUse','iosUiScale','haptic','hapticStrength','touchAimAssist']);
+root.PortShow(4);assert.deepEqual(Array.from(root.PortKeys),['touchScheme','touchWeaponBar','touchPrompts','touchUse','iosUiScale','haptic','hapticStrength','touchAimAssist','reloadDoubleTap','reloadRadial']);
+root.PortSet('reloadDoubleTap','0');assert(root.PortCaption('reloadDoubleTap').endsWith('Выкл.'));
+root.PortAdjust(8,1);assert.deepEqual(calls.slice(-2)[0],['PortSettings','reloadDoubleTap=1']);
+root.PortSet('reloadRadial','0');assert(root.PortCaption('reloadRadial').endsWith('Выкл.'));
+root.PortAdjust(9,1);assert.deepEqual(calls.slice(-2)[0],['PortSettings','reloadRadial=1']);
 root.PortSet('touchWeaponBar','1');assert.equal(root.PortCaption('touchWeaponBar'),'Выбор оружия: Вкл.');
 root.PortAdjust(1,1);assert.deepEqual(calls.slice(-2)[0],['PortSettings','touchWeaponBar=0']);
 assert(root.PortStatus.includes('вкладка внизу экрана'));
@@ -268,25 +291,25 @@ assert.equal(root.PortCaption('haptic'),'Vibration: On');
 assert.equal(root.PortCaption('touchAimAssist'),'Touch aim assist: Off');
 root.PortRussian=true;
 root.PortShow(1);assert.deepEqual(Array.from(root.PortChoices('renderScale')),['50','60','70','80','90','100']);
-root.PortSet('renderScale','50');root.PortAdjust(4,-1);assert.deepEqual(calls.slice(-2)[0],['PortSettings','renderScale=100']);
+root.PortSet('renderScale','50');root.PortAdjust(4,1);assert.deepEqual(calls.pop(),['PortSettings','renderScale=60']);
 root.PortSet('upscaler','0');root.PortAdjust(5,1);assert.deepEqual(calls.slice(-2)[0],['PortSettings','upscaler=1']);
 assert.deepEqual(Array.from(root.PortChoices('upscaler')),['0','1']);
 root.PortSet('upscaler','2');assert.equal(root.PortCaption('upscaler'),'Масштабирование: FSR 1');
 root.PortAdjust(5,1);assert.deepEqual(calls.slice(-2)[0],['PortSettings','upscaler=0']);
 root.PortSet('upscaler','0');
 assert.deepEqual(Array.from(root.PortChoices('anisotropy')),['0','4','8','16']);
-root.PortSet('anisotropy','0');assert.equal(root.PortPanel.Row6.Value.Caption,'Анизотропия: Игра');assert.equal(root.PortCaption('anisotropy').indexOf('...'),-1);
-root.PortAdjust(6,-1);assert.deepEqual(calls.slice(-2)[0],['PortSettings','anisotropy=16']);
+root.PortSet('anisotropy','0');assert.equal(root.PortPanel.Row6.Slider.Caption,'Анизотропия: Игра');assert.equal(root.PortCaption('anisotropy').indexOf('...'),-1);
+root.PortAdjust(6,1);assert.deepEqual(calls.pop(),['PortSettings','anisotropy=4']);
 root.PortSet('anisotropy','16');assert.equal(root.PortCaption('anisotropy'),'Анизотропия: 16x');
 assert(root.PortPanel.Status.includes('Анизотропия применяется после перезапуска'));
 root.PortSet('playerFov','75');root.PortSet('weaponFov','60');
-assert.equal(root.PortPanel.Row3.Fov.Caption,'Обзор игрока: 75 град.');
-assert.equal(root.PortPanel.Row7.Fov.Caption,'Обзор оружия: 60 град.');
-const beforeDrag=calls.length;root._xmouse=410;root.PortFovPress(3);root._xmouse=536;root.OnEnterFrame();
-assert.equal(root.PortPanel.Row3.Fov.Thumb._x,126);assert.equal(calls.length,beforeDrag);
-root.PortFovRelease();assert.deepEqual(calls.pop(),['PortSettings','playerFov=120']);assert.equal(root.PortValues.weaponFov,'60');
-root._xmouse=700;root.PortFovPress(7);root.PortFovRelease();assert.deepEqual(calls.pop(),['PortSettings','weaponFov=40']);
-root.PortAdjust(7,1);assert.deepEqual(calls.pop(),['PortSettings','weaponFov=41']);
+assert.equal(root.PortPanel.Row3.Slider.Caption,'Обзор игрока: 75 град.');
+assert.equal(root.PortPanel.Row7.Slider.Caption,'Обзор оружия: 60 град.');
+const beforeDrag=calls.length;root._xmouse=410;root.PortSliderPress(3);root._xmouse=536;root.OnEnterFrame();
+assert.equal(root.PortPanel.Row3.Slider.Thumb._x,126);assert.equal(calls.length,beforeDrag);
+root.PortSliderRelease();assert.deepEqual(calls.pop(),['PortSettings','playerFov=120']);assert.equal(root.PortValues.weaponFov,'60');
+root._xmouse=700;root.PortSliderPress(7);root.PortSliderRelease();assert.deepEqual(calls.pop(),['PortSettings','weaponFov=40']);
+root.PortSet('weaponFov','40');root.PortAdjust(7,1);assert.deepEqual(calls.pop(),['PortSettings','weaponFov=41']);
 root.PortShow(2);root.PortSet('touchAcceleration','1');root.PortAdjust(1,-1);
 assert.deepEqual(calls.slice(-2)[0],['PortSettings','touchAcceleration=0']);
 root.CancelOrExit();assert.equal(routes.pop(),3);root.PortShow(3);root.CancelOrExit();
@@ -303,6 +326,19 @@ root.PortPickResolution(0,0);assert.deepEqual(calls.pop(),['PortSettings','rende
 root.PortPickResolution(0,0);assert.equal(root.PortRenderScale,'50');
 root.PortGraphicsSet('renderScale','50');root.PortValues.renderScale='50';
 assert.equal(root.PortCaption('renderScale'),'Размер рендера: 1200 x 540 (50%)');
+root.PortGraphicsSet('renderResolutions','58=1266 x 585 (50%),74=1688 x 780 (66.7%),91=2110 x 975 (83.3%),100=2532 x 1170 (100%)');
+root.PortGraphicsSet('renderScale','60');root.PortValues.renderScale='60';
+assert.equal(root.PortSliderValue('renderScale'),'74');
+assert.deepEqual(root.slider,[1,4,11]);
+const longChoices=Array.from({length:51},(_,i)=>String(50+i));
+for(let i=0;i<longChoices.length;i++){
+    assert.equal(root.PortSliderIndex(longChoices,50+i),i);
+    assert.equal(root.PortSliderIndex(longChoices,50.5+i),i);
+}
+const beforeEquivalent=calls.length;root.PortSliderCommit('renderScale','74');
+assert.equal(calls.length,beforeEquivalent);
+root.PortPickResolution(0,-1);
+assert.deepEqual(calls.pop(),['PortSettings','renderScale=58']);
 root.PortTitleFace={_visible:true};root.PortTitleShadow={_visible:true};
 root.XResolution=2400;root.YResolution=1080;root.PortGraphicsSet('uiScale','1.5');
 assert.equal(root._yscale,133);assert.equal(root.PortTitleFace._visible,false);

@@ -16,6 +16,7 @@
 #define _GNU_SOURCE
 #define VK_NO_PROTOTYPES
 #include "r10.h"
+#include "r10_panvk_options.h"
 #include "r10_shaderlib.h"
 #include <vulkan/vulkan.h>
 #include <vulkan/vulkan_android.h>
@@ -35,9 +36,9 @@ void void_native_worker_affinity_begin(void);   /* threads.c: threads created me
 void void_native_worker_offload_begin(void);    /* ... or the big cores beside the guest core; both end with _end */
 void void_native_worker_affinity_end(void);
 extern int void_bioshock_srgb_textures(void) __attribute__((weak));
-PFN_vkGetInstanceProcAddr r10_vk_loader(char *error, size_t size);
+PFN_vkGetInstanceProcAddr r10_vk_loader(char *error, size_t size, uint32_t *panvk_options);
 int r10_vk_driver_active(PFN_vkGetInstanceProcAddr get, VkInstance instance, VkPhysicalDevice gpu,
-                         const VkPhysicalDeviceProperties *properties, uint32_t instance_api, VkDriverId *driver_id);
+                         const VkPhysicalDeviceProperties *properties, uint32_t instance_api);
 
 /* ------------------------------------------------------------------ function table */
 #define VK_INSTANCE_FUNCS(X) \
@@ -87,13 +88,7 @@ static int pipe_audit, pipe_feedback, pipe_reuse;
 static FILE *audit_file, *recipe_file;
 static char pipeline_cache_path[1200];
 static int bc_ok, d24s8_ok;
-/* BIOSHOCK_PANVK_OPTS overrides the measured device defaults for an individual QA profile. */
-enum panvk_option {
-    PANVK_STATIC_INDICES = 0x002,
-    PANVK_QUERY_BATCHES = 0x004,
-    PANVK_ATTACHMENT_LOADS = 0x010,
-    PANVK_QUERY_AVAILABILITY = 0x400
-};
+static int native_r32f, pipe_warmup;
 static uint32_t panvk_options;
 static int panvk_opt(enum panvk_option flag) { return (panvk_options & flag) != 0; }
 static __attribute__((noreturn)) void vk_failed(VkResult r, const char *what);
@@ -1699,7 +1694,7 @@ static int vk_init_inner(r10_device *d)
 {
     (void)d;
     char error[512] = "";
-    vkGetInstanceProcAddr_ = r10_vk_loader(error, sizeof error);
+    vkGetInstanceProcAddr_ = r10_vk_loader(error, sizeof error, &panvk_options);
     if (!vkGetInstanceProcAddr_) { R10_LOG("Vulkan: %s", error); r10_start_error("%s", error); return 0; }
     vkCreateInstance_ = (PFN_vkCreateInstance)vkGetInstanceProcAddr_(NULL, "vkCreateInstance");
     PFN_vkEnumerateInstanceVersion instance_version = (PFN_vkEnumerateInstanceVersion)vkGetInstanceProcAddr_(NULL, "vkEnumerateInstanceVersion");
@@ -1715,24 +1710,10 @@ static int vk_init_inner(r10_device *d)
     if (!load_instance_funcs()) { r10_start_error("the Vulkan driver lacks instance functions (see bioshock.log)"); return 0; }
     gpu = port_vulkan_physical_device(instance, vkEnumeratePhysicalDevices, vkGetPhysicalDeviceProperties, &gpu_props);
     if (!gpu) { R10_LOG("Vulkan: no GPU"); r10_start_error("vkEnumeratePhysicalDevices: no GPU"); return 0; }
-    VkDriverId driver_id;
-    if (!r10_vk_driver_active(vkGetInstanceProcAddr_, instance, gpu, &gpu_props, app.apiVersion, &driver_id)) {
+    if (!r10_vk_driver_active(vkGetInstanceProcAddr_, instance, gpu, &gpu_props, app.apiVersion)) {
         r10_start_error("the %s driver is not active (device %s)", getenv("BIOSHOCK_VULKAN_DRIVER") ? getenv("BIOSHOCK_VULKAN_DRIVER") : "system",
                         gpu_props.deviceName);
         return 0;
-    }
-    panvk_options = 0;
-    if (driver_id == VK_DRIVER_ID_MESA_PANVK) {
-        const char *mask = getenv("BIOSHOCK_PANVK_OPTS");
-        /* The measured Redmi G76 MC4 configuration. A different PanVK GPU still starts with
-         * its previous defaults. The low 16 bits of GPU_ID encode the hardware revision. */
-        if ((gpu_props.deviceID >> 16) == 0x7211 && strstr(gpu_props.deviceName, "G76 MC4"))
-            panvk_options = PANVK_STATIC_INDICES | PANVK_QUERY_BATCHES | PANVK_ATTACHMENT_LOADS | PANVK_QUERY_AVAILABILITY;
-        if (mask && *mask) panvk_options = (uint32_t)strtoul(mask, NULL, 0);
-        /* PanVK exposes the full Mali GPU_ID register as deviceID. */
-        if ((gpu_props.deviceID >> 28) != 7) panvk_options &= ~PANVK_STATIC_INDICES;
-        setenv("R10_PANVK_DEFER_OCCLUSION", panvk_opt(PANVK_QUERY_BATCHES) ? "1" : "0", 1);
-        R10_LOG("Vulkan: PanVK options 0x%x GPU ID 0x%x", panvk_options, gpu_props.deviceID);
     }
     vkGetPhysicalDeviceFeatures(gpu, &gpu_features);
     vkGetPhysicalDeviceMemoryProperties(gpu, &mem_props);
@@ -1764,6 +1745,11 @@ static int vk_init_inner(r10_device *d)
     const char *audit_env = getenv("BIOSHOCK_R10_PIPE_AUDIT");
     const char *reuse_env = getenv("BIOSHOCK_R10_PIPE_REUSE");
     pipe_reuse = !reuse_env || strcmp(reuse_env, "0");
+    native_r32f = r10_env_int("BIOSHOCK_R10_NATIVE_R32F", 1, 0, 1) && !(debug_flags() & 67108864);
+    pipe_warmup = r10_env_int("BIOSHOCK_R10_PIPE_WARMUP", 1, 0, 1) &&
+                  !(debug_flags() & (R10_DEBUG_RECORD_WARMUP | R10_DEBUG_NO_WARMUP));
+    R10_LOG("Vulkan: native R32F %d, background pipeline warmup %d, warmed pipeline reuse %d",
+            native_r32f, pipe_warmup, pipe_reuse && pipe_warmup);
     pipe_audit = audit_env && !strcmp(audit_env, "1");
     pipe_feedback = 0;
     const char *dexts[5] = { "VK_KHR_swapchain" };
@@ -1918,7 +1904,7 @@ static VkFormat color_target_format(VkFormat f)
     if (f == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && (debug_flags() & 1024)) fp.optimalTilingFeatures = 0;   /* measurements */
     const VkFormatFeatureFlags drawn = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
     if (f == VK_FORMAT_R32_SFLOAT && (fp.optimalTilingFeatures & need) != need && (fp.optimalTilingFeatures & drawn) == drawn &&
-        !(debug_flags() & 67108864)) {
+        native_r32f) {
         /* The shadow and depth maps are R32F and never blended; RGBA16F would halve their precision and
          * double their memory and bandwidth (Mali: no 32-bit float blending). Pipelines drawing into it
          * drop blending (pipeline_create: format_blends); BIOSHOCK_R10_DEBUG 67108864 restores the substitute. */
@@ -3359,7 +3345,7 @@ static void *warm_worker(void *arg)
 static void warm_pipelines(void)
 {
     r10_warmup seed;
-    if ((debug_flags() & (R10_DEBUG_RECORD_WARMUP | R10_DEBUG_NO_WARMUP)) ||
+    if (!pipe_warmup ||
         !r10_shaderlib_warmup(&seed) || seed.pipeline_stride != sizeof(warm_pipeline) || !seed.pipeline_count) return;
     uint32_t hot = pipe_reuse && seed.retained_count <= RETAINED_MAX ? seed.retained_count : 0;
     if (hot) {

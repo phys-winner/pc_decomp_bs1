@@ -4,13 +4,14 @@
 #include <vulkan/vulkan.h>
 #include "r10.h"
 #include "panvk_identity.h"
+#include "r10_panvk_options.h"
 #include "replacements/vulkan_driver.h"
 #include <errno.h>
 #include <limits.h>
 #include <stdlib.h>
-#include <sys/system_properties.h>
 
 #define TURNIP_DRIVER "libut3_turnip.so"
+#define PANVK_JM_DRIVER "libvulkan_panfrost_jm.so"
 
 static char driver_path[PATH_MAX];
 static char turnip_auto_file[PATH_MAX];
@@ -38,11 +39,12 @@ static void watch_turnip_mode(void)
         turnip_auto_file[0] = 0;
 }
 
-PFN_vkGetInstanceProcAddr r10_vk_loader(char *error, size_t size)
+PFN_vkGetInstanceProcAddr r10_vk_loader(char *error, size_t size, uint32_t *panvk_options)
 {
     const char *mode = getenv("BIOSHOCK_VULKAN_DRIVER");
     driver_path[0] = 0;
     turnip_auto_file[0] = 0;
+    *panvk_options = 0;
     if (!mode || !*mode || !strcmp(mode, "system")) {
         PFN_vkGetInstanceProcAddr get = port_open_system_vulkan();
         if (!get) {
@@ -72,19 +74,37 @@ PFN_vkGetInstanceProcAddr r10_vk_loader(char *error, size_t size)
         snprintf(error, size, "the external Vulkan driver path must be absolute");
         return NULL;
     }
+    const char *name = custom ? custom : panvk ? PORT_PANVK_DRIVER : TURNIP_DRIVER;
     if (panvk) {
         const char *page_error = port_panvk_page_size_error(!custom);
         if (page_error || access("/dev/mali0", R_OK | W_OK)) {
             snprintf(error, size, "%s", page_error ? page_error : "PanVK requires an accessible Mali GPU (/dev/mali0)");
             return NULL;
         }
-        char product[PROP_VALUE_MAX];
-        /* The begonia gralloc cannot display the image layout PanVK otherwise selects. */
-        if (__system_property_get("ro.product.device", product) && !strcmp(product, "begonia"))
-            setenv("MESA_GRALLOC_LINEAR", "1", 0);
+        const char *jm = getenv("PORT_PANVK_JM");
+        int use_jm = !custom && jm && !strcmp(jm, "1");
+        if (use_jm) name = PANVK_JM_DRIVER;
+        const char *source = "default";
+        if (r10_panvk_parse_options(getenv("BIOSHOCK_PANVK_OPTS"), panvk_options))
+            source = "QA override";
+        else if (r10_panvk_parse_options(getenv("PORT_PANVK_OPTS"), panvk_options))
+            source = "launcher";
+        const char *linear = getenv("MESA_GRALLOC_LINEAR");
+        linear = linear && !strcmp(linear, "0") ? "0" : "1";
+        if (setenv("MESA_GRALLOC_LINEAR", linear, 1) ||
+            setenv("R10_PANVK_DEFER_OCCLUSION", (*panvk_options & PANVK_QUERY_BATCHES) ? "1" : "0", 1)) {
+            snprintf(error, size, "cannot configure PanVK: %s", strerror(errno));
+            return NULL;
+        }
+        static int reported;
+        if (!reported) {
+            reported = 1;
+            const char *variant = custom ? "imported" : use_jm ? "jm-patched" : "legacy";
+            const char *basename = custom ? strrchr(custom, '/') + 1 : name;
+            R10_LOG("Vulkan: PanVK ICD %s (%s) opts 0x%x (source %s), linear window buffers %s",
+                    variant, basename, *panvk_options, source, linear);
+        }
     }
-
-    const char *name = custom ? custom : panvk ? PORT_PANVK_DRIVER : TURNIP_DRIVER;
     if (snprintf(driver_path, sizeof driver_path, "%s%s%s", custom ? "" : directory, custom ? "" : "/", name) >= (int)sizeof driver_path) {
         snprintf(error, size, "Vulkan driver path too long");
         return NULL;
@@ -94,7 +114,7 @@ PFN_vkGetInstanceProcAddr r10_vk_loader(char *error, size_t size)
 }
 
 int r10_vk_driver_active(PFN_vkGetInstanceProcAddr get, VkInstance instance, VkPhysicalDevice gpu,
-                         const VkPhysicalDeviceProperties *properties, uint32_t instance_api, VkDriverId *driver_id)
+                         const VkPhysicalDeviceProperties *properties, uint32_t instance_api)
 {
     VkPhysicalDeviceDriverProperties driver = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
     if (instance_api >= VK_API_VERSION_1_1 && properties->apiVersion >= VK_API_VERSION_1_2) {
@@ -105,7 +125,6 @@ int r10_vk_driver_active(PFN_vkGetInstanceProcAddr get, VkInstance instance, VkP
             get_properties(gpu, &p);
         }
     }
-    *driver_id = driver.driverID;
     if (!driver_path[0]) {
         R10_LOG("VULKAN_DRIVER system");
         return 1;

@@ -146,7 +146,7 @@ static char *parent_path(const char *path)
     return slash ? strndup(path, (size_t)(slash - path)) : strdup("");
 }
 
-static int parse_part(obb_part *part)
+static int zip_directory(const obb_part *part, uint64_t *offset, uint64_t *length, uint64_t *entries_count)
 {
     if (part->size < 22) return -1;
     size_t tail_size = part->size < 65557 ? (size_t)part->size : 65557;
@@ -181,6 +181,73 @@ static int parse_part(obb_part *part)
     }
     free(tail);
     if (result || count > OBB_MAX_FILES || !range64(cd_offset, cd_size, part->size)) return -1;
+    *offset = cd_offset;
+    *length = cd_size;
+    *entries_count = count;
+    return 0;
+}
+
+/* A launcher remount can leave a valid index and a missing sidecar file. Recover a small
+ * deflated member by the index's path, size and CRC even with an older ZMI1 index. */
+int void_zip_read_deflated(int fd, const char *path, size_t length, uint32_t crc, void *output)
+{
+    struct stat st;
+    if (!length || length > (1u << 20) || fstat(fd, &st) || st.st_size < 0) return -1;
+    obb_part part = { .fd = fd, .size = (uint64_t)st.st_size };
+    uint64_t position, directory_size, count;
+    if (zip_directory(&part, &position, &directory_size, &count)) return -1;
+    uint64_t end = position + directory_size;
+    size_t path_length = strlen(path);
+    for (uint64_t i = 0; i < count; ++i) {
+        uint8_t entry[46];
+        if (!range64(position, sizeof entry, end) || read_at(fd, 0, position, entry, sizeof entry) ||
+            u32(entry) != 0x02014b50u) return -1;
+        uint16_t name_length = u16(entry + 28), extra_length = u16(entry + 30);
+        uint64_t name_offset = position + sizeof entry;
+        uint64_t extra_offset = name_offset + name_length;
+        position = extra_offset + extra_length + u16(entry + 32);
+        if (position > end) return -1;
+        if (u16(entry + 10) != 8 || (u16(entry + 8) & 1) || u32(entry + 16) != crc || name_length < path_length)
+            continue;
+        char name[1024];
+        if (name_length >= sizeof name || read_at(fd, 0, name_offset, name, name_length)) continue;
+        size_t prefix = name_length - path_length;
+        if ((prefix && name[prefix - 1] != '/') || strncasecmp(name + prefix, path, path_length)) continue;
+        uint64_t size = u32(entry + 24), packed = u32(entry + 20), local = u32(entry + 42);
+        if (size == UINT32_MAX || packed == UINT32_MAX || local == UINT32_MAX) {
+            uint8_t extra[64];
+            size_t available = extra_length < sizeof extra ? extra_length : sizeof extra;
+            size_t used = 0;
+            if (read_at(fd, 0, extra_offset, extra, available) ||
+                (size == UINT32_MAX && zip64_value(extra, available, &used, &size)) ||
+                (packed == UINT32_MAX && zip64_value(extra, available, &used, &packed)) ||
+                (local == UINT32_MAX && zip64_value(extra, available, &used, &local))) continue;
+        }
+        uint8_t header[30];
+        if (size != length || !packed || packed > (2u << 20) || !range64(local, sizeof header, part.size) ||
+            read_at(fd, 0, local, header, sizeof header) || u32(header) != 0x04034b50u ||
+            u16(header + 8) != 8 || (u16(header + 6) & 1) || u16(header + 26) != name_length) continue;
+        uint64_t data = local + sizeof header + name_length + u16(header + 28);
+        if (!range64(data, packed, part.size)) continue;
+        uint8_t *compressed = malloc((size_t)packed);
+        if (!compressed) return -1;
+        z_stream stream = { .next_in = compressed, .avail_in = (uInt)packed, .next_out = output, .avail_out = (uInt)length };
+        int ok = 0;
+        if (!read_at(fd, 0, data, compressed, (size_t)packed) && inflateInit2(&stream, -MAX_WBITS) == Z_OK) {
+            ok = inflate(&stream, Z_FINISH) == Z_STREAM_END && stream.total_out == length &&
+                 stream.total_in == packed && crc32(0, output, (uInt)length) == crc;
+            inflateEnd(&stream);
+        }
+        free(compressed);
+        if (ok) return 0;
+    }
+    return -1;
+}
+
+static int parse_part(obb_part *part)
+{
+    uint64_t cd_offset, cd_size, count;
+    if (zip_directory(part, &cd_offset, &cd_size, &count)) return -1;
     void_log("[obb] directory count=%llu offset=%llu bytes=%llu", (unsigned long long)count, (unsigned long long)cd_offset, (unsigned long long)cd_size);
     part->first = entry_count;
     part->count = (uint32_t)count;

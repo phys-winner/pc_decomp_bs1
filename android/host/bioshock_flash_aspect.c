@@ -86,7 +86,10 @@ static void hud_trace(uint32_t root)
         "healthBar._x", "healthBar._xscale", "healthBar._visible", "maxHealth", "healthBarWidth", "HealthBGMidStartWidth",
         "healthBar.HealthBGMid._x", "healthBar.HealthBGMid._width", "healthBar.HealthBGMid._xscale",
         "healthBar.HealthBGCapEnd._x", "healthBar.healthBar_mc._x", "healthBar.healthBar_mc._width",
-        "healthBar.healthBar_mc._xscale", "bioAmmoBar.BioAmmoBGMid._width", "bioAmmoBar.BioAmmoBGCapEnd._x"};
+        "healthBar.healthBar_mc._xscale", "bioAmmoBar.BioAmmoBGMid._width", "bioAmmoBar.BioAmmoBGCapEnd._x",
+        "_y", "centerBox._x", "centerBox.EnemyType._x", "centerBox.EnemyType._y",
+        "centerBox.EnemyType._xscale", "centerBox.EnemyType._yscale", "centerBox.EnemyType._currentframe",
+        "WidescreenBars._currentframe", "WidescreenBars._x", "WidescreenBars._y", "WidescreenBars._yscale"};
     char line[2048], value[64];
     int used = snprintf(line, sizeof line, "[flash-aspect] trace");
     for (unsigned i = 0; i < sizeof paths / sizeof *paths && used < (int)sizeof line - 96; ++i) {

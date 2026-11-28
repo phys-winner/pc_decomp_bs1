@@ -10,11 +10,13 @@ import java.util.ArrayDeque;
  */
 final class UiTouchInput {
     /** Native probe flags: a tap clicks, list rows follow the finger, a drag adjusts, a tap changes the option. */
-    static final int TAP = 1, ROWS = 2, DRAG = 4, OPTION = 8, FREE_DRAG = 16;
+    static final int TAP = 1, ROWS = 2, DRAG = 4, OPTION = 8, FREE_DRAG = 16, DROP = 32;
     /**
      * List requests beside -8..8 rows: from 64 until the gesture retires the
      * game highlights the row under the moving cursor (held beyond the list,
-     * it steps); 65 taps the option row under the cursor.
+     * it steps); 65 taps the option row under the cursor or commits a native
+     * DROP target. DROP carries row/option permission bits but suppresses
+     * their ordinary hover and option-tap behavior.
      */
     static final int HOVER = 64, OPTION_TAP = 65;
     interface Sink {
@@ -83,7 +85,7 @@ final class UiTouchInput {
             if(kind==0)return;
             flags=kind;classified=true;
             // Rows follow the finger from now on, in the game's own Tick.
-            if((flags&ROWS)!=0&&!sink.scroll(HOVER)){cancel();return;}
+            if((flags&ROWS)!=0&&(flags&DROP)==0&&!sink.scroll(HOVER)){cancel();return;}
         }
         advance();
     }
@@ -100,7 +102,12 @@ final class UiTouchInput {
             }
         }
         if(!sink.pointer(gesture.x,gesture.y)){cancel();return;}
-        if(!gesture.moved&&(flags&TAP)!=0&&(flags&OPTION)==0) {
+        if(gesture.moved&&(flags&DROP)!=0) {
+            // Native only offers DROP on the new-plasmid icon. No source
+            // press: on release it validates and selects the destination slot.
+            if(!gesture.ended)return;
+            if(!sink.scroll(OPTION_TAP)){cancel();return;}
+        } else if(!gesture.moved&&(flags&TAP)!=0&&((flags&OPTION)==0||(flags&DROP)!=0)) {
             if(!gesture.ended)return;
             if(!gesture.pressed) {
                 if(!sink.button(true)){cancel();return;}
@@ -112,7 +119,7 @@ final class UiTouchInput {
         if(!gesture.ended)return;
         if(gesture.dragging) {
             if(!sink.button(false)){cancel();return;}
-        } else if(!gesture.moved&&(flags&OPTION)!=0) {
+        } else if(!gesture.moved&&(flags&OPTION)!=0&&(flags&DROP)==0) {
             if(!sink.scroll(OPTION_TAP)){cancel();return;}
         }
         if(!sink.scroll(0)){cancel();return;}

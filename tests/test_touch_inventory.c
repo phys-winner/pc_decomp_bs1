@@ -43,14 +43,14 @@ int main(void)
 
     /* Restore the item to isolate context checks. */
     put(PAWN + 2244, 6);
-    for (unsigned test = 0; test < 7; ++test) {
+    for (unsigned test = 0; test < 8; ++test) {
         touch_live_pawn = test == 0 ? 0 : PAWN;
         touch_hud_movie = test == 1 ? 0 : HUD;
         menu_scene = test == 2 ? PAUSE : 0;
         menu_picker = test == 3;
         touch_scene_input = test == 4 ? SCENE_INPUT_MOVEMENT : SCENE_INPUT_NORMAL;
         cinematic = test == 5;
-        void_bioshock_touch_options(1, test == 6 ? 4 : 1);
+        void_bioshock_touch_options(test != 7, test == 6 ? 4 : 1);
         assert(void_touch_inventory(snapshot, 0) == 0);
         assert(void_touch_inventory_request((11 << 8) | 4, shotgun) == -1);
     }

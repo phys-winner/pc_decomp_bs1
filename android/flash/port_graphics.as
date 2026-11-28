@@ -24,13 +24,19 @@ function PortGraphicsSet(Key, Value)
    }
    else _root.PortUpdateResolution();
 }
+// Each entry is the last percent that produces its scene dimensions.
+function PortRenderIndex(Scale)
+{
+   var Index = 0;
+   while(Index < _root.PortRenderScales.length - 1 && Number(_root.PortRenderScales[Index]) < Number(Scale)) Index++;
+   return Index;
+}
 function PortUpdateResolution()
 {
    if(!_root.PortRenderScales) return;
    var Count = _root.PortRenderScales.length;
    if(_root._currentframe != 7 || Count <= 0) return;
-   var Index = 0;
-   while(Index < Count - 1 && _root.PortRenderScales[Index] != _root.PortRenderScale) Index++;
+   var Index = _root.PortRenderIndex(_root.PortRenderScale);
    var Label = _root.PortRenderLabels[_root.PortRenderScales[Index]];
    _root.NumResolutionOptions = Math.max(2,Count);
    _root.UpdateSliderPos(Count == 1 ? 1 : Index,_root.NumResolutionOptions,_root.PCScreenResolution);
@@ -43,9 +49,7 @@ function PortPickResolution(Value, Step)
    if(Count <= 0) return;
    if(Step != 0)
    {
-      Value = 0;
-      while(Value < Count - 1 && _root.PortRenderScales[Value] != _root.PortRenderScale) Value++;
-      Value = (Value + Step + Count) % Count;
+      Value = (_root.PortRenderIndex(_root.PortRenderScale) + Step + Count) % Count;
    }
    var Choice = _root.PortRenderScales[Math.max(0,Math.min(Count - 1,Value))];
    if(Choice != _root.PortRenderScale)

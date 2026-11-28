@@ -42,6 +42,12 @@ static int16_t touch_stick_x, touch_stick_y;
 #define TOUCH_ACTION_BITS 32u
 #define TOUCH_PICKER (1u << 27)
 static uint16_t touch_pad_buttons;
+/* The HUD radial pauses the game. The shoulder stays down until the VM pump
+ * closes the movie, so a lost release cannot leave ForcePause stuck. */
+static int radial_commit, radial_close_pending, radial_reopen;
+static int radial_mode = -1, radial_mode_request = -1;
+extern void void_bioshock_radial_close(int commit) __attribute__((weak));
+extern void void_bioshock_radial_drive(int mode) __attribute__((weak));
 static int16_t touch_right_x, touch_right_y;
 static int32_t touch_gyro_x, touch_gyro_y;
 /* The stick as Java sent it, before the axis dead-zone compensation, and the
@@ -107,6 +113,7 @@ static void touch_observe_game(void);
 static void touch_reset_locked(void);
 static int touch_releasing;
 static int ui_logical_x, ui_logical_y, ui_waiting, ui_wait_x, ui_wait_y;
+static int ui_wait_physical, ui_button_physical;
 static uint32_t ui_wait_epoch;
 static uint64_t ui_logical_context, ui_wait_context, ui_wait_started;
 static int ui_probe_status=-1,ui_scroll_pending;
@@ -129,6 +136,12 @@ static uint64_t ui_button_context, ui_button_started;
 static uint8_t dik_latched[256], mouse_latched[8];
 static int32_t mouse_dx, mouse_dy, mouse_dz;
 static uint8_t mouse_buttons[8];
+static uint64_t physical_mouse_ns;
+static uint64_t physical_mouse_context;
+static unsigned physical_mouse_seen_buttons, physical_mouse_target_buttons;
+static float physical_mouse_x_fraction, physical_mouse_y_fraction;
+static int32_t physical_mouse_look_x, physical_mouse_look_y;
+static int32_t physical_mouse_dx, physical_mouse_dy;
 static uint32_t sequence;
 
 #define RING 256
@@ -140,6 +153,12 @@ static pending_t pending[512];
 static int pending_count;
 static int ui_message(uint32_t message)
 { return (message>=UI_PROBE && message<=UI_END) || (message>=0x200u && message<=0x208u); }
+
+static int pointer_ui_message(pending_t event)
+{
+    return (event.context & 3u) == 3u && (ui_message(event.msg) ||
+        (!event.touch && event.msg >= 0x20Au && event.msg <= 0x20Cu));
+}
 
 static void clip_bounds_locked(int32_t rect[4])
 {
@@ -310,6 +329,7 @@ uint32_t void_vk_to_dik(uint32_t vk)
     case 0x2C: return 0xB7;   /* SYSRQ */
     case 0x6A: return 0x37;   /* MULTIPLY */
     case 0x6B: return 0x4E;   /* ADD */
+    case 0x6C: return 0xB3;   /* SEPARATOR (DIK_NUMPADCOMMA) */
     case 0x6D: return 0x4A;   /* SUBTRACT */
     case 0x6E: return 0x53;   /* DECIMAL */
     case 0x6F: return 0xB5;   /* DIVIDE */
@@ -370,6 +390,11 @@ static int ring_take(ring_t *r, void_input_event *out, int max, int peek, int *o
 {
     pthread_mutex_lock(&input_lock);
     if (r == &mouse_ring) touch_wheel_flush_locked();
+    if (r == &mouse_ring && (physical_mouse_look_x || physical_mouse_look_y)) {
+        if (physical_mouse_look_x) ring_push(r, 0, (uint32_t)physical_mouse_look_x);
+        if (physical_mouse_look_y) ring_push(r, 4, (uint32_t)physical_mouse_look_y);
+        physical_mouse_look_x = physical_mouse_look_y = 0;
+    }
     if (r == &mouse_ring && (touch_look_x || touch_look_y)) {
         int was = touch_dispatch;
         touch_dispatch = (int)touch_epoch;
@@ -548,12 +573,15 @@ void void_input_mouse_warp(int x, int y)
     pthread_mutex_unlock(&input_lock);
 }
 
+static const uint16_t mouse_down_message[5] = {0x201, 0x204, 0x207, 0x20B, 0x20B};
+static const uint16_t mouse_up_message[5] = {0x202, 0x205, 0x208, 0x20C, 0x20C};
+
 static void mouse_button_state_locked(int button, int down)
 {
     mouse_buttons[button] = down ? 0x80 : 0;
     if (down) (touch_dispatch ? touch_mouse_latched : mouse_latched)[button] = 0x80;
-    static const uint8_t vks[3] = { 0x01, 0x02, 0x04 };
-    if (button < 3) vk_down[vks[button]] = (uint8_t)(down != 0);
+    static const uint8_t vks[5] = { 0x01, 0x02, 0x04, 0x05, 0x06 };
+    if (button < 5) vk_down[vks[button]] = (uint8_t)(down != 0);
     ring_push(&mouse_ring, 12u + (uint32_t)button, down ? 0x80u : 0u);
 }
 
@@ -563,32 +591,151 @@ static void mouse_button_locked(int button, int down)
     /* Flash reads DirectInput before Advance. Publishing both JNI edges here
      * would bypass the same queue that holds WM_UP until Flash consumes DOWN. */
     if(!ordered) mouse_button_state_locked(button,down);
-    static const uint32_t downs[3] = { 0x0201, 0x0204, 0x0207 }, ups[3] = { 0x0202, 0x0205, 0x0208 };
     uint32_t point=((uint32_t)(cursor_y&0xFFFF)<<16)|(uint32_t)(cursor_x&0xFFFF);
     if (touch_dispatch && !touch_releasing && touch_game_active && (touch_cursor_context&3u)==3u)
         point=ui_point_locked();
-    if (button < 3) pend(down ? downs[button] : ups[button],
-        ordered ? ui_mouse_wparam_locked() : mouse_wparam_locked(), point);
+    if (button < 5) pend(down ? mouse_down_message[button] : mouse_up_message[button],
+        (ordered ? ui_mouse_wparam_locked() : mouse_wparam_locked()) |
+        (button >= 3 ? (uint32_t)(button - 2) << 16 : 0), point);
+}
+
+static int physical_button_state_locked(int button, int down)
+{
+    if (physical_buttons[button] == down) return 0;
+    physical_buttons[button] = (uint8_t)down;
+    return !(button == 0 && touch_game_active && (touch_cursor_context & 3u) == 3u ?
+        ui_mouse_buttons[button] : touch_buttons[button]);
 }
 
 void void_input_mouse_button(int button, int down)
 {
     if (button < 0 || button > 7) return;
     pthread_mutex_lock(&input_lock);
-    physical_buttons[button] = down != 0;
     if (down) mouse_latched[button] = 0x80;
-    int touch_owner=button==0 && touch_game_active && (touch_cursor_context&3u)==3u ? ui_mouse_buttons[button] : touch_buttons[button];
-    if (!touch_owner) mouse_button_locked(button, down);
+    if (physical_button_state_locked(button, down != 0)) mouse_button_locked(button, down);
     pthread_mutex_unlock(&input_lock);
+}
+
+static void mouse_wheel_state_locked(int delta)
+{
+    mouse_dz += delta;
+    ring_push(&mouse_ring, 8, (uint32_t)delta);
+}
+
+static void mouse_wheel_locked(int delta)
+{
+    mouse_wheel_state_locked(delta);
+    pend(0x020Au, ((uint32_t)(delta & 0xFFFF) << 16) | mouse_wparam_locked(), ((uint32_t)(cursor_y & 0xFFFF) << 16) | (uint32_t)(cursor_x & 0xFFFF));
 }
 
 void void_input_mouse_wheel(int delta)
 {
     pthread_mutex_lock(&input_lock);
-    mouse_dz += delta;
-    ring_push(&mouse_ring, 8, (uint32_t)delta);
-    pend(0x020Au, ((uint32_t)(delta & 0xFFFF) << 16) | mouse_wparam_locked(), ((uint32_t)(cursor_y & 0xFFFF) << 16) | (uint32_t)(cursor_x & 0xFFFF));
+    mouse_wheel_locked(delta);
     pthread_mutex_unlock(&input_lock);
+}
+
+static void physical_mouse_release_locked(void)
+{
+    int kept = 0;
+    for (int i = 0; i < pending_count; ++i)
+        if (pending[i].touch || !pointer_ui_message(pending[i])) pending[kept++] = pending[i];
+    pending_count = kept;
+    if (ui_wait_physical) ui_waiting = 0;
+    if (ui_button_physical) ui_button_waiting = 0;
+    for (int i = 0; i < 5; ++i)
+        if (physical_mouse_target_buttons & (1u << i) || physical_buttons[i]) {
+            mouse_latched[i] = 0;
+            if (physical_button_state_locked(i, 0)) mouse_button_locked(i, 0);
+        }
+    physical_mouse_seen_buttons = physical_mouse_target_buttons = 0;
+    physical_mouse_x_fraction = physical_mouse_y_fraction = 0;
+    physical_mouse_look_x = physical_mouse_look_y = 0;
+    physical_mouse_dx = physical_mouse_dy = 0;
+    physical_mouse_context = physical_mouse_ns = 0;
+}
+
+void void_input_physical_release(int keyboard)
+{
+    pthread_mutex_lock(&input_lock);
+    physical_mouse_release_locked();
+    if (keyboard) {
+        memset(dik_latched, 0, sizeof dik_latched);
+        for (unsigned vk = 1; vk < 256; ++vk)
+            if (physical_keys[vk]) {
+                physical_keys[vk] = 0;
+                if (!touch_keys[vk]) key_locked(vk, 0);
+            }
+    }
+    pthread_mutex_unlock(&input_lock);
+}
+
+/* The lifted DI reader multiplies each record by 1/16 before applying
+ * BioShock's own sensitivity. Preserve fractional Android counts there. */
+static void physical_mouse_delta_locked(float dx, float dy)
+{
+    float sx = dx * MOUSE_SUBCOUNTS + physical_mouse_x_fraction;
+    float sy = dy * MOUSE_SUBCOUNTS + physical_mouse_y_fraction;
+    int x = (int)sx, y = (int)sy;
+    physical_mouse_x_fraction = sx - x;
+    physical_mouse_y_fraction = sy - y;
+    physical_mouse_look_x += x;
+    physical_mouse_look_y += y;
+    physical_mouse_dx += x;
+    physical_mouse_dy += y;
+}
+
+/* Coordinates are render pixels in menus and raw relative counts in gameplay. */
+int void_input_physical_mouse(uint64_t context, int absolute, float x, float y, int inside,
+                              unsigned buttons, int wheel)
+{
+    pthread_mutex_lock(&input_lock);
+    unsigned mode = (unsigned)(context & 3u);
+    if (context != touch_cursor_context || mode < 2 || absolute != (mode == 3)) {
+        pthread_mutex_unlock(&input_lock);
+        return 0;
+    }
+    if (physical_mouse_context && physical_mouse_context != context) physical_mouse_release_locked();
+    physical_mouse_context = context;
+    physical_mouse_ns = void_monotonic_ns();
+    unsigned changed = buttons ^ physical_mouse_seen_buttons;
+    physical_mouse_seen_buttons = buttons;
+    unsigned target = (physical_mouse_target_buttons & buttons) | (inside ? changed & buttons : 0);
+    changed = physical_mouse_target_buttons ^ target;
+    if (mode == 3) {
+        if (pending_count >= 464) {
+            physical_mouse_release_locked();
+            pthread_mutex_unlock(&input_lock);
+            return 0;
+        }
+        int px = (int)x, py = (int)y;
+        clamp_point_locked(px, py, &px, &py);
+        uint32_t point = (uint32_t)px | (uint32_t)py << 16;
+        uint32_t flags = mouse_wparam_locked();
+        pending_t *last = pending_count ? &pending[pending_count - 1] : NULL;
+        if (last && !last->touch && last->context == context && last->msg == 0x200u)
+            last->lparam = point;
+        else
+            pending[pending_count++] = (pending_t){0x200u, flags, point, 0, context};
+        for (int button = 0; button < 5; ++button)
+            if (changed & (1u << button)) {
+                unsigned down = (target >> button) & 1u;
+                uint32_t msg = down ? mouse_down_message[button] : mouse_up_message[button];
+                uint32_t id = button >= 3 ? (uint32_t)(button - 2) : 0;
+                pending[pending_count++] = (pending_t){msg, id << 16, point, 0, context};
+            }
+        if (wheel && inside)
+            pending[pending_count++] = (pending_t){0x20Au, (uint32_t)(uint16_t)wheel << 16, point, 0, context};
+    } else {
+        if (x || y) physical_mouse_delta_locked(x, y);
+        for (int button = 0; button < 5; ++button)
+            if ((changed & (1u << button)) && physical_button_state_locked(button, (target >> button) & 1u))
+                mouse_button_locked(button, (target >> button) & 1u);
+        if (wheel) mouse_wheel_locked(wheel);
+    }
+    physical_mouse_target_buttons = target;
+    pthread_mutex_unlock(&input_lock);
+    return 1;
 }
 
 void void_input_keyboard_snapshot(uint8_t keys[256])
@@ -611,7 +758,10 @@ void void_input_mouse_snapshot(int32_t *dx, int32_t *dy, int32_t *dz, uint8_t bu
     touch_observe_game();
     pthread_mutex_lock(&input_lock);
     touch_wheel_flush_locked();
-    *dx = mouse_dx; *dy = mouse_dy; *dz = mouse_dz;
+    int32_t physical_dx = physical_mouse_dx / MOUSE_SUBCOUNTS, physical_dy = physical_mouse_dy / MOUSE_SUBCOUNTS;
+    physical_mouse_dx %= MOUSE_SUBCOUNTS;
+    physical_mouse_dy %= MOUSE_SUBCOUNTS;
+    *dx = mouse_dx + physical_dx; *dy = mouse_dy + physical_dy; *dz = mouse_dz;
     mouse_dx = mouse_dy = mouse_dz = 0;
     touch_mouse_dx = touch_mouse_dy = touch_wheel = 0;
     for (int i = 0; i < 8; ++i) buttons[i] = mouse_buttons[i] | mouse_latched[i] | touch_mouse_latched[i];
@@ -695,9 +845,55 @@ static int ui_scroll(int steps,uint64_t context)
 
 static void touch_weapon_deliver(void);
 
+static void radial_service(void)
+{
+    pthread_mutex_lock(&input_lock);
+    int close = radial_close_pending;
+    int commit = radial_commit;
+    int held = (touch_held & TOUCH_PICKER) != 0;
+    int want = radial_mode; /* Category was latched on the touch picker DOWN. */
+    pthread_mutex_unlock(&input_lock);
+    int owned = void_machine_is_owned && void_machine_is_owned();
+    if (close) {
+        if (owned && void_bioshock_radial_close) void_bioshock_radial_close(commit);
+        pthread_mutex_lock(&input_lock);
+        if (radial_close_pending) {
+            int keep = (touch_held & TOUCH_PICKER) && radial_reopen &&
+                (radial_mode == 0 || radial_mode == 1);
+            touch_right_x = touch_right_y = 0;
+            radial_close_pending = 0;
+            radial_commit = 0;
+            radial_reopen = 0;
+            if (!keep) {
+                touch_pad_buttons = 0;
+                radial_mode = -1;
+                radial_mode_request = -1;
+            }
+            ++touch_packet;
+        }
+        held = (touch_held & TOUCH_PICKER) != 0 && !radial_close_pending;
+        want = radial_mode;
+        pthread_mutex_unlock(&input_lock);
+    }
+    if (!held || want < 0) return;
+    if (owned && void_bioshock_radial_drive) void_bioshock_radial_drive(want);
+    pthread_mutex_lock(&input_lock);
+    if (!radial_close_pending && (touch_held & TOUCH_PICKER)) {
+        uint16_t shoulder = want == 1 ? 0x0100u : 0x0200u;
+        if (touch_pad_buttons != shoulder || radial_mode != want) {
+            touch_pad_buttons = shoulder;
+            ++touch_packet;
+        }
+        radial_mode = want;
+        radial_mode_request = -1;
+    }
+    pthread_mutex_unlock(&input_lock);
+}
+
 void void_input_pump(void)
 {
     touch_observe_game();
+    radial_service();
     if (void_bioshock_settings_poll) void_bioshock_settings_poll();
     touch_weapon_deliver();
     pending_t local[512];
@@ -717,10 +913,13 @@ void void_input_pump(void)
     if (ui_target_clear && void_touch_ui_scroll && void_machine_is_owned && void_machine_is_owned()) {
         (void)void_touch_ui_scroll(INT32_MIN);ui_target_clear=0;
     }
-    if (touch_game_active && (touch_cursor_context&3u)==3u)
+    if ((touch_cursor_context&3u)==3u) {
+        /* The last physical MOVE can leave the queue before the movie
+         * consumes its position. Keep driving it even when the mouse stops. */
+        ui_present = ui_waiting && ui_wait_physical;
         for (int i=0;i<pending_count;++i)
-            if (pending[i].touch && (pending[i].context&3u)==3u &&
-                ui_message(pending[i].msg)) { ui_present=1;break; }
+            if (pointer_ui_message(pending[i])) { ui_present=1;break; }
+    }
     if (pending_count) {
         static unsigned pending_logs;
         if (pending_logs++ < 96)
@@ -744,7 +943,8 @@ void void_input_pump(void)
     }
     for (int i = 0; !feedback && i < pending_count; ++i) {
         pending_t event = pending[i];
-        if (event.touch == (int)touch_epoch && event.context == touch_cursor_context && ui_message(event.msg)) {
+        if ((!event.touch || event.touch == (int)touch_epoch) &&
+            event.context == touch_cursor_context && pointer_ui_message(event)) {
             target_x = (uint16_t)event.lparam; target_y = (uint16_t)(event.lparam >> 16); feedback = 1;
         }
     }
@@ -776,6 +976,9 @@ void void_input_pump(void)
     } else ui_ack_valid=0;
     if (ui_present && owned && feedback && !positioned && ack==1)
         ui_feedback_motion_locked(target_x, target_y, xy);
+    if (ui_waiting && ui_wait_physical && (ack==2 || (ack==1 &&
+        ui_near((int)xy[0], ui_wait_x) && ui_near((int)xy[1], ui_wait_y))))
+        ui_waiting=0;
     if (ui_present) {
         static unsigned ui_logs;
         if (ui_logs++ < 160)
@@ -796,7 +999,7 @@ void void_input_pump(void)
         pending_t event=pending[i];
         if (event.touch && (uint32_t)event.touch!=touch_epoch) continue;
         if (event.context && event.context!=touch_cursor_context) continue;
-        int ui=event.touch && (event.context&3u)==3u && ui_message(event.msg);
+        int ui=pointer_ui_message(event);
         if (ui && failed)continue;
         if (ui) {
             if (ui_waiting && (ui_wait_epoch!=touch_epoch || ui_wait_context!=touch_cursor_context))
@@ -815,6 +1018,7 @@ void void_input_pump(void)
             if (!ready) {
                 ui_waiting=1;ui_wait_x=x;ui_wait_y=y;
                 ui_wait_epoch=touch_epoch;ui_wait_context=touch_cursor_context;ui_wait_started=now;
+                ui_wait_physical = !event.touch;
             }
             {
                 static unsigned ui_event_logs;
@@ -823,6 +1027,7 @@ void void_input_pump(void)
                         event.msg, xy[0], xy[1], x, y, ready, moved, blocked);
             }
             if (event.msg==0x200u) {
+                if (!event.touch) event.wparam = mouse_wparam_locked();
                 local[n++]=event;
                 if (!ready) blocked=1;
                 continue;
@@ -831,7 +1036,8 @@ void void_input_pump(void)
                 /* An edge without a preceding MOVE still exposes its target
                  * before waiting. Keep the edge and every later UI point. */
                 pending_t move=event;move.msg=0x200u;
-                if (event.msg>=UI_PROBE)move.wparam=ui_mouse_wparam_locked();
+                if (!event.touch) move.wparam=mouse_wparam_locked();
+                else if (event.msg>=UI_PROBE)move.wparam=ui_mouse_wparam_locked();
                 if (event.msg==0x201u) move.wparam&=~1u;
                 local[n++]=move;
                 pending[kept++]=event;blocked=1;continue;
@@ -860,7 +1066,18 @@ void void_input_pump(void)
                 if (result>0)event.msg=UI_SCROLL_ACK;
                 pending[kept++]=event;blocked=1;continue;
             }
-            if(event.msg==0x201u || event.msg==0x202u) {
+            if (!event.touch) {
+                if (event.msg == 0x20Au) {
+                    mouse_wheel_state_locked((int16_t)(event.wparam >> 16));
+                } else {
+                    int button = event.msg >= 0x20Bu ? 2 + (int)(event.wparam >> 16) :
+                        ((int)event.msg - 0x201) / 3;
+                    int down = event.msg == mouse_down_message[button];
+                    if (!physical_button_state_locked(button, down)) continue;
+                    mouse_button_state_locked(button, down);
+                }
+                event.wparam = (event.wparam & 0xFFFF0000u) | mouse_wparam_locked();
+            } else if(event.msg==0x201u || event.msg==0x202u) {
                 int down=event.msg==0x201u;
                 ui_mouse_buttons[0]=(uint8_t)down;
                 if(down)touch_button_ledger[0]=1;
@@ -875,6 +1092,7 @@ void void_input_pump(void)
                 ui_button_waiting = 1; ui_button_expected = event.msg == 0x201u;
                 ui_button_x = x; ui_button_y = y; ui_button_context = touch_cursor_context;
                 ui_button_epoch = touch_epoch; ui_button_started = now;
+                ui_button_physical = !event.touch;
             }
             /* Keep a later drag point out of the same pump as its DOWN/UP.
              * The normal message loop dispatches this edge before UI Tick. */
@@ -988,11 +1206,29 @@ static void touch_actions_locked(uint32_t mask)
         if (bit < 2) touch_button_locked((int)bit, down);
         else if (bit == 5 || bit == 6) {
             if (down) touch_wheel_pending += bit == 5 ? 120 : -120;
+        } else if (bit == 27) {
+            /* Retail OpenAbilityMenu/OpenWeaponMenu. The release stays latched until the
+             * pump runs PortTouchRadialClose, including when this reset dropped the finger. */
+            if (down) {
+                int mode = radial_mode_request == 0 || radial_mode_request == 1 ? radial_mode_request :
+                    (__atomic_load_n(&touch_vehicle_flags, __ATOMIC_ACQUIRE) & (1u << 28) ? 1 : 0);
+                radial_mode = mode;
+                radial_mode_request = -1;
+                if (radial_close_pending) radial_reopen = 1;
+                touch_pad_buttons = mode == 1 ? 0x0100u : 0x0200u;
+            } else {
+                radial_close_pending = 1;
+                radial_reopen = 0;
+                touch_right_x = touch_right_y = 0;
+            }
+            ++touch_packet;
+            void_log("[touch-radial] %s shoulder=%04X mode=%d packet=%u", down ? "open" : "close",
+                touch_pad_buttons, radial_mode, touch_packet);
         } else {
             static const uint8_t keys[32] = {
                 0,0,32,'C','E',0,0,27,0x77,0x78,'Q','L','M',
                 0x70,0x71,0x72,0x73,0x74,0x75,'B','T','Z',0xA2,
-                'R','F','V','H',0xA0,0,0,0,0
+                'R','F','V','H',0,0,0,0,0
             };
             if (keys[bit]) touch_key_locked(keys[bit], down);
         }
@@ -1043,6 +1279,9 @@ static void touch_reset_locked(void)
     for (int i = 0; i < pending_count; ++i) if (!pending[i].touch) pending[count++] = pending[i];
     pending_count = count;
     touch_actions_locked(0);
+    /* A reset is never a selection. The shoulder stays down until the pump unpauses. */
+    radial_commit = 0;
+    radial_reopen = 0;
     /* Re-issue neutral for the release ledger even after repeated cancels:
      * a preceding generation's UP may already be in a consumer's local queue.
      * Window-message keys are re-released only while the guest's queue holds
@@ -1067,7 +1306,7 @@ static void touch_reset_locked(void)
         ++touch_packet;
     touch_connected = 0; touch_stick_x = touch_stick_y = 0;
     touch_move_x = touch_move_y = 0;
-    touch_pad_buttons = 0; touch_right_x = touch_right_y = 0;
+    if (!radial_close_pending) { touch_pad_buttons = 0; touch_right_x = touch_right_y = 0; }
     touch_gyro_x = touch_gyro_y = 0;
     /* A cancelled swipe must not leave the original bar showing its preview. */
     if (weapon_previewing) { weapon_pending = 3u << 8; weapon_previewing = 0; }
@@ -1114,10 +1353,12 @@ static void touch_observe_game(void)
             touch_game_active=touch_game_seen=1;
             __atomic_store_n(&touch_vehicle, (int)snapshot[2], __ATOMIC_RELEASE);
         } else if (drift) touch_blocked = 0;
+        if ((changed || drift) && physical_mouse_context) physical_mouse_release_locked();
         if (changed || drift)
             __atomic_store_n(&touch_cursor_context, (((before>>2)+1)<<2)|flags, __ATOMIC_RELEASE);
         if (!touch_game_logged && snapshot[0]) { touch_game_logged=1;log_context=1; }
     } else if (touch_game_active) {
+        if (physical_mouse_context) physical_mouse_release_locked();
         touch_reset_locked();touch_game_active=0;
         __atomic_store_n(&touch_vehicle, -1, __ATOMIC_RELEASE);
         uint64_t before=__atomic_load_n(&touch_cursor_context, __ATOMIC_RELAXED);
@@ -1157,6 +1398,7 @@ void void_input_cursor_visible(int shown)
     uint64_t previous = __atomic_load_n(&touch_cursor_context, __ATOMIC_RELAXED);
     uint64_t flags = 2u | (shown ? 1u : 0u);
     if ((previous & 3u) != flags) {
+        if (physical_mouse_context) physical_mouse_release_locked();
         touch_reset_locked();
         __atomic_store_n(&touch_cursor_context, (((previous >> 2) + 1) << 2) | flags, __ATOMIC_RELEASE);
     }
@@ -1347,7 +1589,7 @@ int void_input_pad_firing(void)
     return firing;
 }
 
-static int touch_gyro_submit(float x,float y,float dx,float dy,uint32_t held,uint64_t expected_context)
+static __attribute__((unused)) int touch_gyro_submit(float x,float y,float dx,float dy,uint32_t held,uint64_t expected_context)
 {
     int physical = void_input_pad_present();
     if (!touch_submit(x,y,physical?0.f:dx,physical?0.f:dy,held,expected_context)) return 0;
@@ -1403,6 +1645,13 @@ static int16_t touch_aim_axis(float value)
 }
 
 /* Called by the JNI entry below; host fixtures build this file without UT3_ANDROID_APP. */
+static int android_pad_removed;
+
+int void_input_expected_pad_removal(void)
+{
+    return __atomic_load_n(&android_pad_removed, __ATOMIC_ACQUIRE);
+}
+
 static __attribute__((unused)) int pad_set(int present, int playstation, uint32_t buttons, uint32_t left_trigger, uint32_t right_trigger,
                    int lx, int ly, int rx, int ry)
 {
@@ -1411,6 +1660,7 @@ static __attribute__((unused)) int pad_set(int present, int playstation, uint32_
     if (!present) buttons = left_trigger = right_trigger = 0, lx = ly = rx = ry = 0;
     pthread_mutex_lock(&input_lock);
     int arrived = present && !pad_present, removed = !present && pad_present;
+    if (arrived || removed) __atomic_store_n(&android_pad_removed, removed, __ATOMIC_RELEASE);
     /* Log edges the original consumer sees: buttons and the trigger threshold 90. */
     int edge = buttons != pad_buttons || (left_trigger > 90) != (pad_left_trigger > 90) ||
         (right_trigger > 90) != (pad_right_trigger > 90);
@@ -1475,8 +1725,9 @@ int void_input_touch_pc_mouse(void)
     pthread_mutex_lock(&input_lock);
     uint64_t context = __atomic_load_n(&touch_cursor_context, __ATOMIC_RELAXED);
     int touch_owns = !pad_present || touch_active_ns >= pad_active_ns;
-    int enabled = touch_game_active && !touch_blocked && touch_owns &&
-        ((context & 3u) == 2u ? touch_connected : (context & 3u) == 3u && pad_present);
+    int mouse_owns = physical_mouse_context == context && physical_mouse_ns && physical_mouse_ns >= pad_active_ns;
+    int enabled = mouse_owns || (touch_game_active && !touch_blocked && touch_owns &&
+        ((context & 3u) == 2u ? touch_connected : (context & 3u) == 3u && pad_present));
     pthread_mutex_unlock(&input_lock);
     return enabled;
 }
@@ -1510,6 +1761,13 @@ static int xinput_state(uint32_t index, uint8_t out[16], int consume)
         int16_t x = touch_stick_x, y = touch_stick_y;
         int16_t rx = touch_right_x, ry = touch_right_y;
         uint16_t buttons = touch_pad_buttons;
+        if ((touch_held & TOUCH_PICKER) || radial_close_pending) {
+            static unsigned radial_logs;
+            if (consume && radial_logs++ < 12) void_log("[touch-radial] XInput poll shoulder=%04X packet=%u",buttons,touch_packet);
+            /* The game uses either stick for its active radial. Suppress walking while selecting
+             * and while the release is waiting for the movie to unpause. */
+            x = rx; y = ry;
+        }
         uint8_t left = 0, right = 0;
         if (steering && (context&3u)==2u && (touch_move_x != 0 || touch_move_y != 0))
             touch_look_steer(touch_move_x, touch_move_y, steer, steer_flags, &x, &y);
@@ -1564,6 +1822,17 @@ static int xinput_state(uint32_t index, uint8_t out[16], int consume)
     return connected;
 }
 
+void void_input_radial_aim(int mode, int commit)
+{
+    pthread_mutex_lock(&input_lock);
+    /* Only a new touch gesture chooses its category. Movement, selection and
+     * the final UP cannot change the shoulder or re-open the opposite wheel. */
+    if (!(touch_held & TOUCH_PICKER) && !radial_close_pending)
+        radial_mode_request = mode == 0 || mode == 1 ? mode : -1;
+    radial_commit = commit ? 1 : 0;
+    pthread_mutex_unlock(&input_lock);
+}
+
 int void_input_touch_pad(uint32_t index, uint8_t out[16]) { return xinput_state(index, out, 1); }
 int void_input_pad_peek(uint32_t index, uint8_t out[16]) { return xinput_state(index, out, 0); }
 
@@ -1571,7 +1840,7 @@ int void_input_pad_peek(uint32_t index, uint8_t out[16]) { return xinput_state(i
  * is recorded here; the VM-owned pump writes the script's mailbox. */
 static int touch_weapon(int phase, int slot, uint64_t context)
 {
-    if (phase < 1 || phase > 10 || slot < 0 || slot > (phase < 4 ? 9 : phase == 8 ? 7 : phase == 9 ? 21 : phase == 10 ? 0 : 30)) return 0;
+    if (phase < 1 || phase > 13 || phase == 11 || phase == 12 || slot < 0 || slot > (phase == 13 ? 1 : phase < 4 ? 9 : phase == 8 ? 7 : phase == 9 ? 21 : phase == 10 ? 0 : 30)) return 0;
     pthread_mutex_lock(&input_lock);
     int valid = context == touch_cursor_context && touch_game_active &&
         (((phase < 4 || phase >= 8) && (context&3u) == 2u) || (phase >= 4 && phase <= 7 && (context&3u) == 3u && (touch_weapon_slots & (1u << 21))));
@@ -1640,6 +1909,12 @@ JNIEXPORT jboolean JNICALL Java_org_bioshock_port_GameActivity_nativeTouchStick(
 {
     (void)env; (void)cls;
     return touch_stick(x, y, (uint64_t)context) ? JNI_TRUE : JNI_FALSE;
+}
+JNIEXPORT void JNICALL Java_org_bioshock_port_GameActivity_nativeRadialAim(JNIEnv *env, jclass cls,
+    jint mode, jint commit)
+{
+    (void)env; (void)cls;
+    void_input_radial_aim(mode, commit);
 }
 /* XINPUT_GAMEPAD of the physical gamepad: wButtons, triggers 0-255, sticks with up positive. */
 JNIEXPORT jboolean JNICALL Java_org_bioshock_port_GameActivity_nativeGamepad(JNIEnv *env, jclass cls,

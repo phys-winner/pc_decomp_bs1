@@ -346,6 +346,8 @@ static int menu_control = 1;
 static int menu_brightness;
 static int menu_picker;
 static int menu_pause;
+static int menu_plasminow;
+static void touch_plasminow_pointer(uint32_t scene);
 
 static int touch_movie_input(uint32_t movie)
 {
@@ -380,6 +382,7 @@ static int touch_movie_menu(uint32_t viewport)
     int menu = 0;
     menu_picker = 0;
     menu_pause = 0;
+    menu_plasminow = 0;
     if (!movies_offset || !touch_member(gui, movies_offset + 4)) goto done;
     uint32_t array = MEM32(gui + movies_offset), count = MEM32(gui + movies_offset + 4);
     if (!count) goto done;
@@ -395,6 +398,7 @@ static int touch_movie_menu(uint32_t viewport)
                 menu_brightness = !strcmp(name, "NTSCColorBars");
                 menu_picker = !strcmp(name, "PCWeaponSelection");
                 menu_pause = !strcmp(name, "Pause");
+                menu_plasminow = !strcmp(name, "PlasmiNow");
                 signature = movie * 33u + MEM32(movie + 268);
                 for (const unsigned char *p = (const unsigned char *)name; *p; ++p) signature = signature * 33u + *p;
                 menu_control = !strcmp(name, "Hacking") || !strcmp(name, "Maps") ||
@@ -539,8 +543,11 @@ void void_bioshock_touch_xinput_state(uint32_t index, int connected)
     static int previous_source; /* Last successful slot zero: virtual or physical. */
     int physical = void_input_pad_present && void_input_pad_present();
     if (connected) { previous_source = physical ? 2 : 1; return; }
-    /* Retire an expected virtual disconnect before original UpdateInput reads its latch. */
-    if (previous_source == 1 && !void_bioshock_touch_enabled() && !physical &&
+    /* Android already offers touch controls on a confirmed unplug. A second,
+     * stock ReconnectController movie would cover the newly restored controls. */
+    extern int void_input_expected_pad_removal(void) __attribute__((weak));
+    int unplugged = previous_source == 2 && void_input_expected_pad_removal && void_input_expected_pad_removal();
+    if ((unplugged || (previous_source == 1 && !void_bioshock_touch_enabled())) && !physical &&
         void_vm_writable(0x11171E38u, 4)) MEM32(0x11171E38u) = 0;
 }
 
@@ -754,6 +761,7 @@ int void_touch_game_read(uint32_t out[4])
                              buttons & 8 ? "UIHighlightRight" : NULL;
         if (method) void_bioshock_movie_call(menu_scene, method, NULL, NULL);
     }
+    touch_plasminow_pointer(menu_plasminow ? menu_scene : 0);
     return 1;
 }
 
@@ -993,17 +1001,21 @@ void void_touch_ios_choices(uint32_t out[2])
 
 static int touch_inventory_available(void)
 {
-    extern int void_bioshock_is_cinematic(void) __attribute__((weak));
     uint32_t options = __atomic_load_n(&touch_options, __ATOMIC_ACQUIRE);
-    return void_machine_is_owned() && (options & 1u) && (options >> 1) != 4 &&
-        touch_live_pawn && touch_hud_movie && !menu_scene && !menu_picker &&
+    return (options & 1u) && (options >> 1) != 4;
+}
+
+static int touch_inventory_playing(void)
+{
+    extern int void_bioshock_is_cinematic(void) __attribute__((weak));
+    return void_machine_is_owned() && touch_live_pawn && touch_hud_movie && !menu_scene && !menu_picker &&
         touch_scene_input == SCENE_INPUT_NORMAL &&
         (!void_bioshock_is_cinematic || !void_bioshock_is_cinematic());
 }
 
 unsigned void_touch_inventory(uint32_t out[TOUCH_INVENTORY_WORDS], uint32_t flags)
 {
-    if (!touch_inventory_available()) return 0;
+    if (!touch_inventory_playing() || !touch_inventory_available()) return 0;
     unsigned cursor = TOUCH_INVENTORY_HEADER;
     out[4] = (flags >> 28) & 1u;
     for (int row = 0; row < 2; ++row) {
@@ -1040,7 +1052,8 @@ static int touch_select_inventory_item(int plasmid, unsigned image, uint32_t exp
 int void_touch_inventory_request(uint32_t request, uint32_t expected_class)
 {
     unsigned phase = request >> 8;
-    if ((phase != 11 && phase != 12) || !expected_class || !touch_inventory_available()) return -1;
+    if ((phase != 11 && phase != 12) || !expected_class ||
+        !touch_inventory_available() || !touch_inventory_playing()) return -1;
     return touch_select_inventory_item(phase == 12, request & 255u, expected_class);
 }
 
@@ -1057,10 +1070,31 @@ static int touch_ios_request(unsigned phase, unsigned image)
     return touch_select_inventory_item(phase == 9, image, 0);
 }
 
+static void radial_movie(const char *method, const char *value)
+{
+    if (!void_machine_is_owned() || !touch_hud_movie || !method) return;
+    void_bioshock_movie_call(touch_hud_movie, method, value, NULL);
+}
+
+void void_bioshock_radial_drive(int mode)
+{
+    radial_movie("PortTouchRadialDrive", mode == 1 ? "1" : "0");
+}
+
+void void_bioshock_radial_close(int commit)
+{
+    radial_movie("PortTouchRadialClose", commit ? "1" : "0");
+}
+
 int void_touch_weapon_request(uint32_t request)
 {
     unsigned phase = request >> 8, slot = request & 255u;
     if (!void_machine_is_owned()) return -1;
+    if (phase == 13) {
+        if (!touch_live_pawn || !touch_hud_movie || menu_scene || slot < 1 || slot > 2) return -1;
+        void_bioshock_movie_call(touch_hud_movie, "PortTouchRadialEnd", slot == 2 ? "1" : "0", NULL);
+        return 1;
+    }
     if (phase >= 8 && phase <= 10) return touch_ios_request(phase, slot);
     if (!menu_picker || !menu_scene || phase < 4 || phase > 7 || slot > 31) return -1;
     extern void void_bioshock_movie_call(uint32_t, const char *, const char *, const char *);
@@ -1201,6 +1235,182 @@ static float touch_movie_number(uint32_t root, const char *path)
     return NAN;
 }
 
+/* PlasmiNow acquisition is normally press-to-equip. Accept an icon-to-slot
+ * drop too, without pressing the source or treating other menu swipes as taps.
+ * Coordinates below are the original 1280x720 stage, never Android pixels. */
+typedef struct {
+    void_regs regs;
+#ifdef RECOMP_X87_WINDOW
+    double fp[RECOMP_X87_SLOTS];
+    int64_t integers[RECOMP_X87_SLOTS];
+    int sp;
+#endif
+} plasmi_guest_state;
+
+static void plasmi_save(plasmi_guest_state *s)
+{
+    void_regs_save(&s->regs);
+#ifdef RECOMP_X87_WINDOW
+    memcpy(s->fp, g_st_win, sizeof s->fp); memcpy(s->integers, g_st_i64_win, sizeof s->integers);
+    s->sp = g_fp_sp;
+#endif
+}
+
+static void plasmi_restore(const plasmi_guest_state *s)
+{
+#ifdef RECOMP_X87_WINDOW
+    memcpy(g_st_win, s->fp, sizeof s->fp); memcpy(g_st_i64_win, s->integers, sizeof s->integers);
+    g_fp_sp = s->sp;
+#endif
+    void_regs_load(&s->regs);
+}
+
+static int plasmi_bool(uint32_t root, const char *path)
+{
+    uint32_t name = void_gstrdup(path);
+    if (!name) return -1;
+    uint32_t args[] = {name};
+    uint32_t text = void_call_guest_this(0x10BF6690u, root, 1, args);
+    void_gfree(name);
+    char value[8] = {0};
+    for (unsigned i = 0; i < sizeof value; ++i) {
+        if (!touch_member(text, i)) return -1;
+        value[i] = (char)MEM8(text + i);
+        if (!value[i]) return !strcmp(value, "true") || !strcmp(value, "1") ? 1 :
+            !strcmp(value, "false") || !strcmp(value, "0") ? 0 : -1;
+    }
+    return -1;
+}
+
+static uint32_t plasmi_root(uint32_t scene)
+{
+    if (!menu_plasminow || scene != menu_scene || !touch_member(scene, 268)) return 0;
+    uint32_t root = MEM32(scene + 268), table = touch_member(root, 0) ? MEM32(root) : 0;
+    return touch_member(table, 88) && MEM32(table + 88) == 0x10BF6690u ? root : 0;
+}
+
+/* All queries here run under plasmi_save/restore, with guest VM ownership. */
+static int plasmi_ready(uint32_t root)
+{
+    return touch_movie_number(root, "_currentframe") == 2 &&
+        plasmi_bool(root, "bNoFunction") == 0 && plasmi_bool(root, "IsPlasmidLoadout") != 1 &&
+        touch_movie_number(root, "buyClip._currentframe") == 1 &&
+        touch_movie_number(root, "DescriptionPopUp._currentframe") == 1;
+}
+
+static int plasmi_source(uint32_t root)
+{
+    if (!plasmi_ready(root)) return 0;
+    float x = touch_movie_number(root, "_xmouse"), y = touch_movie_number(root, "_ymouse");
+    float cx = touch_movie_number(root, "CurrentPlasmid._x"), cy = touch_movie_number(root, "CurrentPlasmid._y");
+    float w = touch_movie_number(root, "CurrentPlasmid._width"), h = touch_movie_number(root, "CurrentPlasmid._height");
+    float radius = fminf(w, h) * .45f, dx = x - cx, dy = y - cy;
+    return isfinite(x) && isfinite(y) && isfinite(cx) && isfinite(cy) &&
+        isfinite(w) && isfinite(h) && w >= 16 && h >= 16 && w <= 512 && h <= 512 &&
+        dx * dx + dy * dy <= radius * radius;
+}
+
+static int plasmi_slot(uint32_t root)
+{
+    /* DefineButton2 166..171 use Shape165: a radius-41 circle centred at
+     * (0,6), translated by these root matrices. The circle is inside the
+     * original eight quadratic HIT arcs; gaps and outside corners stay inert. */
+    static const float centers[6][2] = {{591.1f,538.1f},{631.1f,468.1f},{702.1f,424.1f},
+        {786.1f,423.1f},{856.1f,468.1f},{901.1f,540.1f}};
+    float x = touch_movie_number(root, "_xmouse"), y = touch_movie_number(root, "_ymouse");
+    if (!isfinite(x) || !isfinite(y)) return -1;
+    for (unsigned i = 0; i < 6; ++i) {
+        float dx = x - centers[i][0], dy = y - centers[i][1];
+        if (dx * dx + dy * dy <= 41 * 41) return (int)i;
+    }
+    return -1;
+}
+
+static int plasmi_unlocked(uint32_t root, unsigned slot)
+{
+    float row = touch_movie_number(root, "realRowNumber");
+    if (!isfinite(row) || row < 0 || row > 3 || row != floorf(row) || slot >= 6) return 0;
+    uint32_t offset = touch_property(touch_class(touch_live_pawn), "PlasmidManager");
+    uint32_t manager = offset && touch_member(touch_live_pawn, offset) ? MEM32(touch_live_pawn + offset) : 0;
+    offset = touch_property(touch_class(manager), "Tracks");
+    uint32_t at = offset + 4 * ((unsigned)row + 1);
+    uint32_t track = offset && touch_member(manager, at) ? MEM32(manager + at) : 0;
+    offset = touch_typed_property(touch_class(track), "UnlockedSlots", "IntProperty");
+    unsigned count = offset && touch_member(track, offset) ? MEM32(track + offset) : 0;
+    return count <= 6 && slot < count;
+}
+
+static struct { uint32_t scene, root, epoch; } plasmi_touch;
+static struct { uint32_t scene, root, epoch; unsigned slot; int done; } plasmi_touch_drop;
+static struct { uint32_t scene, root, epoch; int down, armed, pending; } plasmi_pointer;
+
+static int plasmi_touch_begin(void)
+{
+    memset(&plasmi_touch, 0, sizeof plasmi_touch);
+    uint32_t root = plasmi_root(menu_scene);
+    if (!root) return 0;
+    plasmi_guest_state saved; plasmi_save(&saved);
+    int source = plasmi_source(root);
+    plasmi_restore(&saved);
+    if (source) { plasmi_touch.scene = menu_scene; plasmi_touch.root = root; plasmi_touch.epoch = touch_epoch; }
+    return source;
+}
+
+static void plasmi_equip(uint32_t scene, unsigned slot, const char *source)
+{
+    char index[12]; snprintf(index, sizeof index, "%u", slot + 1);
+    void_bioshock_movie_call(scene, "SelectEquippedPlasmidSlot", index, "");
+    if (plasmi_root(scene)) {
+        void_log("[plasmi-drop] dispatch %s slot=%u", source, slot);
+        void_bioshock_movie_call(scene, "AcceptOrSelect", NULL, NULL);
+    }
+}
+
+/* Run every original input snapshot, including after the final physical UP
+ * emptied the event queue. Wait one pump before committing so the existing
+ * INT32_MIN cancellation mailbox can retire a focus/reset release first. */
+static void touch_plasminow_pointer(uint32_t scene)
+{
+    uint32_t root = plasmi_root(scene);
+    if (plasmi_touch_drop.scene && !plasmi_touch_drop.done) {
+        plasmi_touch_drop.done = 1;
+        int valid = root && scene == plasmi_touch_drop.scene && root == plasmi_touch_drop.root &&
+            touch_epoch == plasmi_touch_drop.epoch;
+        if (valid) {
+            plasmi_guest_state saved; plasmi_save(&saved);
+            valid = plasmi_ready(root) && plasmi_unlocked(root, plasmi_touch_drop.slot);
+            plasmi_restore(&saved);
+            if (valid) plasmi_equip(scene, plasmi_touch_drop.slot, "touch");
+        }
+        return;
+    }
+    if (!root || !touch_member(root, 112) || MEM8(root + 112) > 1) {
+        memset(&plasmi_pointer, 0, sizeof plasmi_pointer); return;
+    }
+    int down = MEM8(root + 112);
+    if (plasmi_pointer.scene != scene || plasmi_pointer.root != root || plasmi_pointer.epoch != touch_epoch) {
+        memset(&plasmi_pointer, 0, sizeof plasmi_pointer);
+        plasmi_pointer.scene = scene; plasmi_pointer.root = root; plasmi_pointer.epoch = touch_epoch;
+        plasmi_pointer.down = down; return;
+    }
+    plasmi_guest_state saved; plasmi_save(&saved);
+    int pending = plasmi_pointer.pending; plasmi_pointer.pending = 0;
+    if (pending && !down && plasmi_ready(root) && plasmi_unlocked(root, (unsigned)pending - 1)) {
+        memset(&plasmi_pointer, 0, sizeof plasmi_pointer);
+        plasmi_restore(&saved); plasmi_equip(scene, (unsigned)pending - 1, "mouse"); return;
+    }
+    if (down != plasmi_pointer.down) {
+        plasmi_pointer.down = down;
+        if (down) plasmi_pointer.armed = plasmi_source(root);
+        else if (plasmi_pointer.armed) {
+            plasmi_pointer.armed = 0;
+            int slot = plasmi_ready(root) ? plasmi_slot(root) : -1;
+            if (slot >= 0 && plasmi_unlocked(root, (unsigned)slot)) plasmi_pointer.pending = slot + 1;
+        }
+    }
+    plasmi_restore(&saved);
+}
+
 static int touch_slider_contains(float x, float y, const float bounds[4])
 {
     float width = bounds[2] - bounds[0], height = bounds[3] - bounds[1];
@@ -1230,7 +1440,8 @@ static int touch_settings_slider(void)
         trace = flag && *flag == '1';
     }
     char clip[64] = "BrightnessScrollBar.slider_mc", path[96];
-    int valid = 1, fov = 0;
+    int valid = 1, port_page = 0;
+    unsigned slider_mask = 0;
     int first = 0, last = -1, hit_row = -1;
     float row = NAN, page = NAN, frame = NAN, section = NAN, modal = NAN;
     if (!menu_brightness) {
@@ -1238,10 +1449,15 @@ static int touch_settings_slider(void)
         row = touch_movie_number(root, "selectorPos"); page = touch_movie_number(root, "PortPage");
         frame = touch_movie_number(root, "_currentframe"); section = touch_movie_number(root, "PortSectionFrame");
         modal = touch_movie_number(root, "ConfirmBox._currentframe");
-        fov = page == 1 && frame == section;
+        port_page = isfinite(page) && page > 0 && frame == section;
         valid = isfinite(frame) && frame >= 1 && frame <= 24 && frame == floorf(frame) &&
-            (fov || !(isfinite(page) && page > 0 && frame == section)) && !(isfinite(modal) && modal > 1);
-        if (fov) { first = 3; last = 7; }
+            !(isfinite(modal) && modal > 1);
+        if (valid && port_page) {
+            float mask = touch_movie_number(root, "PortSliderMask");
+            if (mask >= 0 && mask <= 4095 && mask == floorf(mask)) slider_mask = (unsigned)mask;
+            first = 0;
+            last = 11;
+        }
         else if (valid) switch ((int)frame) {
             case 7: first = 8; last = 11; break;
             case 8: first = last = 3; break;
@@ -1262,12 +1478,26 @@ static int touch_settings_slider(void)
     } else if (valid) {
         x = touch_movie_number(root, "_xmouse"); y = touch_movie_number(root, "_ymouse");
         /* Original rollover scripts may lag the consumed point; geometry owns classification. */
-        for (int candidate = first; candidate <= last; candidate += fov ? 4 : 1) {
-            if (fov) snprintf(clip, sizeof clip, "PortFovSlider%d", candidate);
-            else snprintf(clip, sizeof clip, "PortSlider%d_%d", (int)frame, candidate);
-            for (unsigned i = 0; i < 4; ++i) {
-                snprintf(path, sizeof path, "%s_%s", clip, hit_fields[i]);
-                bounds[i] = touch_movie_number(root, path);
+        float relative[4];
+        if (slider_mask) for (unsigned i = 0; i < 4; ++i) {
+            snprintf(path, sizeof path, "PortSettingSlider_%s", hit_fields[i]);
+            relative[i] = touch_movie_number(root, path);
+        }
+        for (int candidate = first; candidate <= last; ++candidate) {
+            if (port_page) {
+                if (!(slider_mask & (1u << candidate))) continue;
+                snprintf(path, sizeof path, "PortPanel.Row%d._x", candidate);
+                float left = touch_movie_number(root, path);
+                snprintf(path, sizeof path, "PortPanel.Row%d._y", candidate);
+                float top = touch_movie_number(root, path);
+                for (unsigned i = 0; i < 4; ++i) bounds[i] = relative[i] + (i & 1 ? top : left);
+                snprintf(clip, sizeof clip, "PortPanel.Row%d.Slider", candidate);
+            } else {
+                snprintf(clip, sizeof clip, "PortSlider%d_%d", (int)frame, candidate);
+                for (unsigned i = 0; i < 4; ++i) {
+                    snprintf(path, sizeof path, "%s_%s", clip, hit_fields[i]);
+                    bounds[i] = touch_movie_number(root, path);
+                }
             }
             if (touch_slider_contains(x, y, bounds)) { hit_row = candidate; break; }
         }
@@ -1284,7 +1514,8 @@ static int touch_settings_slider(void)
     memcpy(g_st_win, window, sizeof window); memcpy(g_st_i64_win, integers, sizeof integers);
 #endif
     void_regs_load(&saved);
-    int drag = valid && movie == touch_ui_scene() && touch_slider_contains(x, y, bounds);
+    int drag = valid && movie == touch_ui_scene() &&
+        (menu_brightness ? touch_slider_contains(x, y, bounds) : hit_row >= 0);
     if (trace && traces++ < 32) {
         void_log("[ui-slider] movie=%08X clip=%s row=%g hit=%d page=%g frame=%g section=%g modal=%g mouse=%g,%g bounds=%g,%g..%g,%g drag=%d",
             movie, clip, (double)row, hit_row, (double)page, (double)frame, (double)section, (double)modal,
@@ -1354,6 +1585,9 @@ static void touch_list_follow(uint32_t scene, int y)
 
 int void_touch_ui_control(void)
 {
+    /* DROP uses the existing row-option mailbox permission (2|8), but Java
+     * suppresses its list/option behavior when the dedicated DROP bit is set. */
+    if (menu_plasminow) return 1 | (void_machine_is_owned() && plasmi_touch_begin() ? 2 | 8 | 32 : 0);
     if (menu_brightness || menu_control == (1 | 4))
         return 1 | (void_machine_is_owned() && touch_settings_slider() ? 4 : 0) |
             (!menu_brightness && void_machine_is_owned() && touch_list_screen() ? 2 : 0);
@@ -1364,6 +1598,31 @@ int void_touch_ui_control(void)
  * INT32_MIN retires the gesture; 1 means delivered. Rows follow the finger in void_touch_ui_position. */
 int void_touch_ui_scroll(int steps)
 {
+    if (steps == INT32_MIN) {
+        memset(&plasmi_touch, 0, sizeof plasmi_touch);
+        memset(&plasmi_touch_drop, 0, sizeof plasmi_touch_drop);
+        memset(&plasmi_pointer, 0, sizeof plasmi_pointer);
+    } else if (steps == 65 && plasmi_touch_drop.scene) {
+        return plasmi_touch_drop.done;
+    } else if (steps == 65 && plasmi_touch.scene) {
+        uint32_t scene = plasmi_touch.scene, root = plasmi_root(scene), epoch = plasmi_touch.epoch;
+        int valid = root && root == plasmi_touch.root && epoch == touch_epoch && void_machine_is_owned();
+        memset(&plasmi_touch, 0, sizeof plasmi_touch);
+        if (valid) {
+            plasmi_guest_state saved; plasmi_save(&saved);
+            int slot = plasmi_ready(root) ? plasmi_slot(root) : -1;
+            valid = slot >= 0 && plasmi_unlocked(root, (unsigned)slot);
+            plasmi_restore(&saved);
+            if (valid) {
+                /* The input pump holds input_lock here. Only publish intent;
+                 * the VM-owned snapshot above invokes Flash outside that lock. */
+                plasmi_touch_drop.scene = scene; plasmi_touch_drop.root = root;
+                plasmi_touch_drop.epoch = epoch; plasmi_touch_drop.slot = (unsigned)slot;
+                plasmi_touch_drop.done = 0;
+                return 0;
+            }
+        }
+    }
     if (steps == 64) {
         uint32_t scene = touch_ui_scene();
         list_drag_scene = scene;

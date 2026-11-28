@@ -198,6 +198,14 @@ static void check_host_availability(r10_query *q)
 int main(int argc, char **argv)
 {
     assert(argc == 2);
+    uint32_t mask = 0;
+    assert(r10_panvk_parse_options("0x416", &mask) && mask == 0x416);
+    assert(r10_panvk_parse_options("1046", &mask) && mask == 0x416);
+    assert(r10_panvk_parse_options("0Xffff", &mask) && mask == 0x416);
+    assert(r10_panvk_parse_options("0x0", &mask) && mask == 0);
+    const char *invalid[] = { NULL, "", "-1", "+2", " 2", "0x", "0x2bad_", "4294967296", "0x100000000" };
+    for (unsigned i = 0; i < sizeof invalid / sizeof invalid[0]; ++i)
+        assert(!r10_panvk_parse_options(invalid[i], &mask) && mask == 0);
     host_reset_queries = strstr(argv[1], "host") ? host_reset : NULL;
     prefix_mode = strstr(argv[1], "prefix") != NULL;
     panvk_options = (prefix_mode ? PANVK_QUERY_BATCHES : 0) | (host_reset_queries ? PANVK_QUERY_AVAILABILITY : 0);

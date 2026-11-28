@@ -2,6 +2,7 @@
 #include "host.h"
 #include <errno.h>
 #ifdef UT3_ANDROID_APP
+#include "input.h"
 #include <jni.h>
 #include <strings.h>
 #include <sys/stat.h>
@@ -16,6 +17,7 @@ extern void void_bioshock_render_hdr(int wanted) __attribute__((weak));
 extern void void_bioshock_render_poll(void) __attribute__((weak));
 extern void void_bioshock_render_scale(int percent) __attribute__((weak));
 extern void void_bioshock_upscaler(int mode) __attribute__((weak));
+extern int r10_scene_base_size(uint32_t w, uint32_t h, uint32_t base[2]) __attribute__((weak));
 extern void void_bioshock_touch_context(uint32_t source, uint32_t flags) __attribute__((weak));
 extern void void_bioshock_tweak(const char *key, const char *value) __attribute__((weak));
 extern void void_bioshock_tweaks_poll(void) __attribute__((weak));
@@ -28,11 +30,11 @@ static const char *setting_keys[] = {
     "touchAltSensitivity", "touchAcceleration", "touchEnabled", "touchUse", "touchPrompts", "renderScale", "upscaler",
     "anisotropy", "playerFov", "weaponFov", "physicsRate", "fixScrounger", "cutsceneFps", "mouseRaw",
     "touchScheme", "iosUiScale", "haptic", "hapticStrength", "touchAimAssist", "touchWeaponBar", "renderResolutions",
-    "cheats", "touchStickDeadZone", "touchStickVisibility", "touchStaticStick",
+    "cheats", "reloadDoubleTap", "reloadRadial", "touchStickDeadZone", "touchStickVisibility", "touchStaticStick",
     "resetLayout", "editLayout"
 };
 /* The movement page fetches its options together when opened. */
-enum { MOVEMENT_SETTINGS = 3, SETTINGS_COMMANDS = 2 };
+enum { MOVEMENT_SETTINGS = 3, SETTINGS_COMMANDS = 2, SETTING_RESULT_CAPACITY = 4096 };
 
 static int setting_key(const char *key)
 {
@@ -75,11 +77,14 @@ void void_bioshock_movie_call(uint32_t movie, const char *method, const char *ke
     int sp = g_fp_sp;
     memcpy(window, g_st_win, sizeof window); memcpy(integers, g_st_i64_win, sizeof integers);
 #endif
-    uint32_t name = void_gstrdup(method), format = void_gstrdup(key ? "%s,%s" : "");
-    uint32_t guest_key = key ? void_gstrdup(key) : 0, guest_value = key ? void_gstrdup(value) : 0;
-    if (name && format && (!key || (guest_key && guest_value))) {
+    /* Radial callbacks take one string; settings callbacks take two. A missing
+     * second argument must not reach void_gstrdup/strlen or the guest varargs. */
+    int nargs = !key ? 3 : value ? 5 : 4;
+    uint32_t name = void_gstrdup(method), format = void_gstrdup(!key ? "" : value ? "%s,%s" : "%s");
+    uint32_t guest_key = key ? void_gstrdup(key) : 0, guest_value = key && value ? void_gstrdup(value) : 0;
+    if (name && format && (!key || guest_key) && (nargs != 5 || guest_value)) {
         uint32_t args[] = {movie, name, format, guest_key, guest_value};
-        (void)void_call_guest(0x10A66CD0u, key ? 5 : 3, args, 0);
+        (void)void_call_guest(0x10A66CD0u, nargs, args, 0);
     }
     if (guest_value) void_gfree(guest_value);
     if (guest_key) void_gfree(guest_key);
@@ -97,10 +102,28 @@ static int graphics_setting(const char *key)
     return !strcmp(key, "uiScale") || !strcmp(key, "renderScale") || !strcmp(key, "renderResolutions");
 }
 
+static int request_port_setting(const char *key, const char *value, char *out, size_t cap)
+{
+    const char *query = value;
+#ifdef UT3_ANDROID_APP
+    char mode[24];
+    if (!value && !strcmp(key, "renderResolutions") && r10_scene_base_size) {
+        int width, height;
+        uint32_t base[2];
+        void_input_screen_size(&width, &height);
+        if (r10_scene_base_size((uint32_t)width, (uint32_t)height, base)) {
+            snprintf(mode, sizeof mode, "%ux%u", base[0], base[1]);
+            query = mode;
+        }
+    }
+#endif
+    return void_android_port_setting ? void_android_port_setting(key, query, out, cap) : ENOSYS;
+}
+
 static void publish_setting(uint32_t movie, const char *key, const char *value)
 {
-    char result[4096];
-    int error = void_android_port_setting ? void_android_port_setting(key, value, result, sizeof result) : ENOSYS;
+    char result[SETTING_RESULT_CAPACITY];
+    int error = request_port_setting(key, value, result, sizeof result);
     if (error) {
         void_log("[port-settings] %s failed: %d", key, error);
         return;
@@ -245,9 +268,9 @@ void void_bioshock_settings_poll(void)
             void_bioshock_movie_call(movie, "PortLanguage", language ? language : "int", "");
             if (void_android_port_setting) {
                 const char *const keys[] = {"uiScale", "renderResolutions", "renderScale"};
-                char value[256];
+                char value[SETTING_RESULT_CAPACITY];
                 for (unsigned i = 0; i < sizeof keys / sizeof *keys; ++i)
-                    if (!void_android_port_setting(keys[i], NULL, value, sizeof value) && *value)
+                    if (!request_port_setting(keys[i], NULL, value, sizeof value) && *value)
                         void_bioshock_movie_call(movie, "PortGraphicsSet", keys[i], value);
             }
         }

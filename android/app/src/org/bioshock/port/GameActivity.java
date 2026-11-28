@@ -48,6 +48,10 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     static native String nativeGpuStrings();
     static native void nativePause(boolean paused);
     static native void nativeKey(int vk, boolean down);
+    static native void nativeMouse(float x, float y, int width, int height, int buttons, int wheel, long context,
+        boolean hover);
+    static native void nativePhysicalRelease(boolean keyboard);
+    static native void nativeCaptureState(boolean requested, boolean captured, long context);
     static native boolean nativePointer(float x, float y, boolean relative);
     static native boolean nativeUiBegin(long context);
     static native int nativeUiControl(long context);
@@ -64,6 +68,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     static native boolean nativeTouchInventorySelect(int phase, int image, int itemClass, long context);
     static native void nativeTouchReset();
     static native void nativeTouchOptions(boolean enabled, int promptMode);
+    static native void nativeRadialAim(int mode, int commit);
     static native void nativeTouchAim(boolean on);
     static native long nativeTouchContext();
     static native int nativeTouchVehicle();
@@ -88,12 +93,17 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private TextView status;
     private GameControls controls;
     private GamepadInput gamepad;
+    private PhysicalMouse mouse;
     /** A gamepad that goes away mid-press sends no further edges; one that arrives is controller 0 at once. */
     private final android.hardware.input.InputManager.InputDeviceListener gamepads =
         new android.hardware.input.InputManager.InputDeviceListener() {
             @Override public void onInputDeviceAdded(int id) { if (gamepad != null) gamepad.attach(id); inputDevicesChanged(); }
-            @Override public void onInputDeviceChanged(int id) { if (gamepad != null) { gamepad.release(GamepadInput.attached()); gamepad.attach(id); } inputDevicesChanged(); }
-            @Override public void onInputDeviceRemoved(int id) { if (gamepad != null) gamepad.release(GamepadInput.attached()); inputDevicesChanged(); }
+            @Override public void onInputDeviceChanged(int id) { if (gamepad != null) gamepad.attach(id); inputDevicesChanged(); }
+            @Override public void onInputDeviceRemoved(int id) {
+                if (gamepad != null) gamepad.deviceRemoved(id);
+                if (mouse != null) mouse.release(true);
+                inputDevicesChanged();
+            }
         };
     private SurfaceView gameSurface;
     private DisplayManager displayManager;
@@ -331,11 +341,13 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             result = preferences.getBoolean(key, true) ? "1" : "0";
             break;
         case "touchuse":
+        case "touchweaponbar":
         case "touchmore": {
-            String displayKey = "touchDisplay" + key.substring("touch".length());
+            String displayKey = "touchDisplay" + ("touchweaponbar".equals(key) ? TouchLayout.NAMES[TouchLayout.INVENTORY] :
+                key.substring("touch".length()));
             int mode = preferences.getInt(displayKey, -1);
             boolean shown = TouchLayout.validDisplay(mode) ? (mode & TouchLayout.ON_SCREEN) != 0 :
-                preferences.getBoolean(key, "touchuse".equals(key));
+                preferences.getBoolean(key, !"touchmore".equals(key));
             if (value != null) {
                 if (!"0".equals(value) && !"1".equals(value)) return null;
                 shown = "1".equals(value);
@@ -351,6 +363,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         case "touchinverty":
         case "touchaimassist":
         case "touchstaticstick":
+        case "reloaddoubletap":
+        case "reloadradial":
             if (value != null) {
                 if (!"0".equals(value) && !"1".equals(value)) return null;
                 preferences.put(key, "1".equals(value));
@@ -358,7 +372,6 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             result = preferences.getBoolean(key, false) ? "1" : "0";
             break;
         case "hdr":
-        case "touchweaponbar":
             if (value != null) {
                 if (!"0".equals(value) && !"1".equals(value)) return null;
                 preferences.put(key, "1".equals(value));
@@ -385,16 +398,19 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             result = Integer.toString(valid ? selected : defaultValue);
             break;
         }
-        case "renderresolutions":
-            return value == null ? renderResolutions(displayWidth, displayHeight) : null;
+        case "renderresolutions": {
+            if (value == null) return renderResolutions(displayWidth, displayHeight);
+            // Native DXGI supplies the selected scene mode when the UI uses the display size.
+            int separator = value.indexOf('x');
+            if (separator < 1) return null;
+            int width = Integer.parseInt(value.substring(0, separator));
+            int height = Integer.parseInt(value.substring(separator + 1));
+            return width >= 8 && width <= 8192 && height >= 8 && height <= 8192
+                ? renderResolutions(width, height) : null;
+        }
         case "renderscale": {
             int scale = value != null ? Integer.parseInt(value) : preferences.getInt(key, 100);
-            if (scale < 50 || scale > 100 || scale % 10 != 0) { if (value != null) return null; scale = 100; }
-            if (displayWidth > 0 && displayHeight > 0) {
-                int divisor = renderDivisor(displayWidth, displayHeight);
-                int units = renderUnits(divisor, scale);
-                while (scale < 100 && renderUnits(divisor, scale + 10) == units) scale += 10;
-            }
+            if (scale < 50 || scale > 100) { if (value != null) return null; scale = 100; }
             if (value != null) preferences.put(key, scale);
             result = Integer.toString(scale);
             break;
@@ -491,6 +507,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 preferences.put("touchSize" + name, "");
                 preferences.put("touchDisplay" + name, "");
             }
+            preferences.put(TouchLayout.INVENTORY_OPACITY, "");
             result = "1";
             break;
         case "editlayout":
@@ -541,9 +558,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         if (width <= 0 || height <= 0) return "";
         int divisor = renderDivisor(width, height);
         StringBuilder result = new StringBuilder();
-        for (int scale = 50; scale <= 100; scale += 10) {
+        for (int scale = 50; scale <= 100; ++scale) {
             int units = renderUnits(divisor, scale);
-            if (scale < 100 && renderUnits(divisor, scale + 10) == units) continue;
+            if (scale < 100 && renderUnits(divisor, scale + 1) == units) continue;
             if (result.length() > 0) result.append(',');
             int tenths = (1000 * units + divisor / 2) / divisor;
             result.append(scale).append('=').append(width / divisor * units)
@@ -738,7 +755,12 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void inputDevicesChanged() {
-        boolean external = GamepadInput.externalInputAttached();
+        if (mouse != null) mouse.devicesChanged();
+        updateControllerPrompt();
+    }
+
+    private void updateControllerPrompt() {
+        boolean external = gamepad != null && gamepad.present();
         if (external != externalInputAttached) {
             externalInputAttached = external;
             inputPrompted = false;
@@ -750,24 +772,33 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private void offerTouchVisibility() {
         if (!started || portPreferences == null) return;
         boolean external = externalInputAttached;
-        if (!shouldOfferTouch(external, portPreferences.getBoolean("touchEnabled", true))) {
-            inputPrompted = false;
-            return;
-        }
         if (inputPrompted || !activityResumed || !hasWindowFocus() || inputDialog != null || pauseDialog != null ||
             controls == null || !controls.canOfferInputPrompt() || nativeStatus() != Integer.MAX_VALUE) return;
         inputPrompted = true;
+        if (!shouldOfferTouch(external, portPreferences.getBoolean("touchEnabled", true)) ||
+            portPreferences.getBoolean("touchInputPromptDisabled", false)) return;
         controls.release();
         nativePause(true);
-        inputDialog = new AlertDialog.Builder(this)
+        AlertDialog.Builder builder = new AlertDialog.Builder(this);
+        android.widget.CheckBox remember = new android.widget.CheckBox(builder.getContext());
+        remember.setText(text("Don't ask again", "Больше не предлагать"));
+        inputDialog = builder
             .setTitle(text("On-screen controls", "Наэкранное управление"))
-            .setMessage(external ? text("A controller or keyboard and mouse are connected. Turn off on-screen controls?",
-                "Подключён геймпад или клавиатура с мышью. Отключить наэкранное управление?") :
-                text("No controller or keyboard and mouse detected. Turn on on-screen controls?",
-                "Геймпад и комплект из клавиатуры с мышью не обнаружены. Включить наэкранное управление?"))
-            .setNegativeButton(text("Keep current settings", "Оставить как есть"), null)
-            .setPositiveButton(external ? text("Turn off", "Отключить") : text("Turn on", "Включить"), (dialog, which) -> {
+            .setMessage(external ? text("A controller is connected. Hide the on-screen controls?",
+                "Подключён геймпад. Скрыть наэкранное управление?") :
+                text("No controller detected. Show the on-screen controls?",
+                "Геймпад не обнаружен. Показать наэкранное управление?"))
+            .setView(remember)
+            .setNegativeButton(text("Keep current settings", "Оставить как есть"), (dialog, which) -> {
+                if (remember.isChecked()) {
+                    portPreferences.put("touchInputPromptDisabled", true);
+                    savePortSettings(null);
+                }
+            })
+            .setPositiveButton(external ? text("Hide controls", "Скрыть кнопки") : text("Show controls", "Показать кнопки"), (dialog, which) -> {
+                if (external != externalInputAttached) return;
                 portPreferences.put("touchEnabled", !external);
+                if (remember.isChecked()) portPreferences.put("touchInputPromptDisabled", true);
                 savePortSettings(null);
                 controls.reloadSettings();
             }).create();
@@ -815,6 +846,15 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         if (focused) immersive();
         else if (controls != null) controls.release();
         if (gamepad != null) gamepad.focus(focused);
+        if (mouse != null) {
+            if (focused) mouse.update();
+            else {
+                mouse.release(true);
+                pauseShortcutKey = 0;
+                backDownTime = -1;
+                backConsumed = false;
+            }
+        }
         if (focused) offerTouchVisibility();
     }
 
@@ -850,7 +890,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         getWindow().setAttributes(windowOptions);
         immersive();
         if (Build.VERSION.SDK_INT >= 33)
-            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::back);
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::systemBack);
         root = new FrameLayout(this);
         root.setBackgroundColor(android.graphics.Color.BLACK);
         if (Build.VERSION.SDK_INT >= 29) root.setForceDarkAllowed(false);
@@ -861,7 +901,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         controls.setSettingsAction(this::openPortSettings);
         controls.setPauseAction(this::openPauseChoices);
         root.addView(controls);
-        gamepad = new GamepadInput(handler);
+        mouse = new PhysicalMouse(controls, handler, () -> started && activityResumed && surfaceReady &&
+            hasWindowFocus() && inputDialog == null && pauseDialog == null && !controls.usesAndroidPointer());
+        gamepad = new GamepadInput(handler, this::updateControllerPrompt);
         status = new TextView(this);
         status.setTextColor(0xFFFFFFFF);
         status.setBackgroundColor(0xC0000000);
@@ -884,8 +926,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         if (renderer == null) renderer = "gles";
         try {
             LauncherHooks.configurePanvk(this, renderer);
+            LauncherHooks.configureVulkan(this, renderer);
         } catch (android.system.ErrnoException error) {
-            refuse("PanVK: " + error.getMessage());
+            refuse("Vulkan: " + error.getMessage());
             return;
         }
         launch.recordRenderer(renderer);
@@ -963,6 +1006,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             return;
         }
         started = true;
+        mouse.update();
         if (preferHighRefresh() != initialHighRefresh) applyFrameRate(); // nativeStart loaded the QA flags.
         fpsOverlay = FpsOverlay.create(this, Launch.option(this, "fps_counter"),
             GameActivity::nativeFrameTimes, () -> renderer, this::fpsLimit, GameActivity::nativeGpuStrings);
@@ -989,6 +1033,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         applyFrameRate();
         nativeSurface(holder.getSurface());
         startIfReady();
+        if (mouse != null) mouse.update();
     }
 
     @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
@@ -1002,7 +1047,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     @Override public void surfaceDestroyed(SurfaceHolder holder) {
         surfaceReady = false;
         controls.release();
-        if (gamepad != null) gamepad.release(GamepadInput.attached());
+        if (gamepad != null) gamepad.release(gamepad.present());
+        if (mouse != null) mouse.release(true);
         nativeSurface(null);
     }
 
@@ -1012,7 +1058,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         immersive();
         if (portPreferences != null) {
             ((android.hardware.input.InputManager)getSystemService(INPUT_SERVICE)).registerInputDeviceListener(gamepads, handler);
-            if (gamepad != null) for (int id : android.view.InputDevice.getDeviceIds()) gamepad.attach(id);
+            if (gamepad != null) gamepad.rescan();
             applyFrameRate();
             updatePowerSnapshot();
             nativePause(inputDialog != null || pauseDialog != null);
@@ -1025,12 +1071,15 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     @Override protected void onPause() {
         activityResumed = false;
         pauseShortcutKey = 0;
+        backDownTime = -1;
+        backConsumed = false;
         if (inputDialog != null) inputDialog.dismiss();
         if (pauseDialog != null) pauseDialog.dismiss();
         if (portPreferences != null)
             ((android.hardware.input.InputManager)getSystemService(INPUT_SERVICE)).unregisterInputDeviceListener(gamepads);
         if (controls != null) controls.release();
-        if (gamepad != null) gamepad.release(GamepadInput.attached());
+        if (gamepad != null) gamepad.release(gamepad.present());
+        if (mouse != null) mouse.release(true);
         if (fpsOverlay != null) fpsOverlay.stop();
         nativePause(true);
         super.onPause();
@@ -1050,7 +1099,16 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         if (request == 1 && results.length > 0 && results[0] == 0) startIfReady();
     }
 
-    @Override public void onBackPressed() { back(); }
+    @Override public void onBackPressed() { systemBack(); }
+
+    private void systemBack() {
+        if (mouse != null && mouse.consumeSystemBack()) return;
+        // Some Android builds report a hardware Back both as a key and as
+        // a system Back callback. The key already owns that press.
+        long last = backDownTime;
+        if (last >= 0 || (last < -1 && System.nanoTime() / 1_000_000L + last + 2 < 150)) return;
+        back();
+    }
 
     private void back() {
         if (!started) {
@@ -1069,9 +1127,35 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private long backDownTime = -1;
     private boolean backConsumed;
 
+    void pointerCaptureChanged(boolean captured) {
+        if (mouse != null) mouse.captureChanged(captured);
+    }
+
+    @Override public boolean dispatchTouchEvent(android.view.MotionEvent event) {
+        if (mouse != null && mouse.motion(event, false)) return true;
+        return super.dispatchTouchEvent(event);
+    }
+
     @Override public boolean dispatchGenericMotionEvent(android.view.MotionEvent event) {
+        if (mouse != null && mouse.motion(event, false)) return true;
         if (started && gamepad != null && gamepad.motion(event)) return true;
         return super.dispatchGenericMotionEvent(event);
+    }
+
+    boolean extraKeyboardBinding(KeyEvent event) {
+        if (!started || (event.getAction() != KeyEvent.ACTION_DOWN && event.getAction() != KeyEvent.ACTION_UP)) return false;
+        int vk = KeyboardBindings.extraVk(event);
+        if (vk == 0) return false;
+        nativeKey(vk, event.getAction() == KeyEvent.ACTION_DOWN && !event.isCanceled());
+        return true;
+    }
+
+    @Override public boolean onKeyDown(int keyCode, KeyEvent event) {
+        return extraKeyboardBinding(event) || super.onKeyDown(keyCode, event);
+    }
+
+    @Override public boolean onKeyUp(int keyCode, KeyEvent event) {
+        return extraKeyboardBinding(event) || super.onKeyUp(keyCode, event);
     }
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
@@ -1104,8 +1188,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                         pauseShortcutKey = key;
                         backConsumed = true;
                     }
+                    if (!backConsumed) nativeKey(27, true);
                 }
-                if (!backConsumed) nativeKey(27, true);
                 return true;
             }
             if (event.getAction() == KeyEvent.ACTION_UP) {
@@ -1115,7 +1199,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                         if (!event.isCanceled() && !openPauseChoices()) pauseGame();
                     }
                     if (!backConsumed) nativeKey(27, false);
-                    backDownTime = -1;
+                    backDownTime = -System.nanoTime() / 1_000_000L - 2;
                     backConsumed = false;
                 }
                 return true;

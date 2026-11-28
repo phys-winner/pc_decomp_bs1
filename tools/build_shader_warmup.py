@@ -72,10 +72,44 @@ def with_retained(seed: bytes, captures: list[bytes]) -> bytes:
     return struct.pack("<4s5I", magic, 2, pairs, recipes, stride, count) + seed[24:] + selected[24 + 16 * hot_pairs:]
 
 
+def merge_gles(seed: bytes, captures: list[tuple[bytes, int]], prioritize: bool = False) -> bytes:
+    """Merge actual GLES pairs; leave every Vulkan recipe/retained recipe byte-identical.
+
+    Include loading pairs too: a cache-identity hit does not imply its GLES program pair was in the old seed.
+    When requested, captured gameplay bursts lead the list, then captured loading pairs, then old coverage.
+    The first 512 pairs are the startup fast path; the background worker visits the same ordered list.
+    """
+    if len(seed) < 24:
+        raise ValueError("Expected a complete warmup seed")
+    magic, version, count, recipes, stride, retained = struct.unpack_from("<4s5I", seed)
+    if (magic != b"BSWP" or version not in (1, 2) or stride != RECIPE_SIZE or count > FULL_LIMIT
+            or recipes > FULL_LIMIT or retained > 256 or (version == 1 and retained)
+            or len(seed) != 24 + count * 16 + (recipes + retained) * stride):
+        raise ValueError("Expected a complete version 1/2 warmup seed")
+    old = [seed[24 + 16*i:24 + 16*(i+1)] for i in range(count)]
+    gameplay, loading = [], []
+    for capture, loaded_frame in captures:
+        records = [(int(frame), int(vs, 16), int(ps, 16)) for frame, vs, ps in GLES_FIRST_USE.findall(capture)]
+        if not records:
+            raise ValueError("Expected GLES first-use records in the log")
+        batches = Counter(frame for frame, _, _ in records)
+        for frame, vs, ps in records:
+            pair = struct.pack("<QQ", vs, ps)
+            if frame > loaded_frame: gameplay.append((batches[frame], pair))
+            else: loading.append(pair)
+    gameplay.sort(key=lambda item: -item[0])
+    observed = [pair for _, pair in gameplay] + loading
+    pairs = list(dict.fromkeys(observed + old if prioritize else old + observed))
+    if len(pairs) > FULL_LIMIT:
+        raise ValueError("Merged GLES pairs exceed the device warmup capacity")
+    return (struct.pack("<4s5I", magic, version, len(pairs), recipes, stride, retained)
+            + b"".join(pairs) + seed[24 + count * 16:])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("capture", type=Path, help="Vulkan r10-pipelines.raw capture")
-    parser.add_argument("--loaded-frame", type=int, required=True, help="Last frame recorded during the level load")
+    parser.add_argument("capture", type=Path, nargs="?", help="Vulkan r10-pipelines.raw capture")
+    parser.add_argument("--loaded-frame", type=int, help="Last frame recorded during the level load")
     parser.add_argument("--also", nargs=2, metavar=("CAPTURE", "LOADED_FRAME"), action="append", default=[])
     parser.add_argument("--gles-capture", nargs=2, metavar=("LOG", "LOADED_FRAME"), action="append", default=[])
     parser.add_argument("--gles-trace", type=Path, action="append", default=[])
@@ -84,7 +118,20 @@ def main():
                         help=f"keep up to {FULL_LIMIT} recipes and pairs, recipes of every capture first (background warm-up)")
     parser.add_argument("--retain-capture", type=Path, action="append", default=[],
                         help="capture restricted to measured foreground bursts whose handles should stay live")
+    parser.add_argument("--merge-seed", type=Path, help="merge GLES captures into this existing v1/v2 seed")
+    parser.add_argument("--prioritize-gles", action="store_true", help="put captured GLES gameplay/loading pairs before old coverage")
     options = parser.parse_args()
+    if options.merge_seed:
+        if options.capture or options.also or options.retain_capture or options.gles_trace or not options.gles_capture:
+            parser.error("--merge-seed requires --gles-capture and no Vulkan/trace inputs")
+        contents = merge_gles(options.merge_seed.read_bytes(),
+                              [(Path(path).read_bytes(), int(frame)) for path, frame in options.gles_capture],
+                              options.prioritize_gles)
+        options.output.write_bytes(contents)
+        print(f"Merged GLES coverage into {options.output}: {struct.unpack_from('<I', contents, 8)[0]} pairs")
+        return
+    if options.capture is None or options.loaded_frame is None:
+        parser.error("capture and --loaded-frame are required unless using --merge-seed")
     captures = [(options.capture.read_bytes(), options.loaded_frame)]
     captures.extend((Path(path).read_bytes(), int(frame)) for path, frame in options.also)
     gles_captures = [(Path(path).read_bytes(), int(frame)) for path, frame in options.gles_capture]

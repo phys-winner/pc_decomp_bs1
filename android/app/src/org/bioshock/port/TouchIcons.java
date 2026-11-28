@@ -16,7 +16,7 @@ final class TouchIcons {
         WEAPON = 10, SEATS = 11, BOARD = 12, MORE = 13, PAUSE = 14, SCORES = 15, MAP = 16, ORDERS = 17,
         BEST = 18, FEIGN = 19, TAUNT = 20, TITAN = 21, HORN = 22, SETTINGS = 23, KEYBOARD = 24, CLOSE = 25,
         BACK = 26, PLAY = 27, MENU = 28, DONE = 29, RESET = 30, DEPLOY = 31, UNDEPLOY = 32,
-        SWITCH = 33, SAVE = 34, LOAD = 35, HEAL = 36, HELP = 37, WALK = 38, HACK = 39;
+        SWITCH = 33, SAVE = 34, LOAD = 35, HEAL = 36, HELP = 37, WALK = 38, HACK = 39, PREVIOUS = 40, NEXT = 41;
     /** The controls' fill colour, also used to cut details out of filled icons. */
     static final int BUTTON_RGB = 0x12161C;
     // UI thread only; created on the first draw.
@@ -28,7 +28,7 @@ final class TouchIcons {
      * paint's style, stroke, cap, join and colour are restored afterwards.
      */
     static boolean draw(Canvas canvas, Paint paint, int icon, float cx, float cy, float size, int color) {
-        if (icon < FIRE || icon > HACK || !(size > 0)) return false;
+        if (icon < FIRE || icon > NEXT || !(size > 0)) return false;
         if (path == null) { path = new Path(); oval = new RectF(); }
         Paint.Style style = paint.getStyle();
         float stroke = paint.getStrokeWidth();
@@ -97,6 +97,11 @@ final class TouchIcons {
         case WALK:
             oval.set(4, 3, 9, 13); canvas.drawOval(oval, paint); oval.set(15, 10, 20, 20); canvas.drawOval(oval, paint);
             line(canvas, paint, 5, 17, 8, 17); line(canvas, paint, 16, 23, 19, 23); break;
+        case PREVIOUS:
+            arrowLeft(canvas, paint); line(canvas, paint, 3, 5, 3, 19); break;
+        case NEXT:
+            canvas.save(); canvas.rotate(180,12,12); arrowLeft(canvas, paint);
+            line(canvas, paint, 3, 5, 3, 19); canvas.restore(); break;
         case HACK:
             canvas.drawRect(3, 7, 9, 17, paint); canvas.drawRect(15, 7, 21, 17, paint);
             line(canvas, paint, 9, 12, 15, 12); line(canvas, paint, 12, 5, 12, 19); break;

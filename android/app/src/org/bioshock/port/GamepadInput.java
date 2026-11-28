@@ -26,7 +26,8 @@ final class GamepadInput {
     /** The original force feedback sets motor speeds every tick; a one-shot outlasts the poll. */
     private static final long RUMBLE_POLL_MS = 40, RUMBLE_MS = 1000, RUMBLE_RENEW_MS = 800;
     private final Handler handler;
-    private int keys, hat, device = -1, logged = -1, rumbleMotors, rumbleLogged;
+    private final Runnable connectionChanged;
+    private int keys, hat, device = -1, logged = Integer.MIN_VALUE, rumbleMotors, rumbleLogged;
     private float leftX, leftY, rightX, rightY, leftTrigger, rightTrigger, keyLeftTrigger, keyRightTrigger;
     private boolean present, playStation, focused = true, rumblePolling;
     private long rumbleSince;
@@ -38,16 +39,35 @@ final class GamepadInput {
         }
     };
 
-    GamepadInput(Handler handler) { this.handler = handler; }
+    GamepadInput(Handler handler, Runnable connectionChanged) {
+        this.handler = handler;
+        this.connectionChanged = connectionChanged;
+    }
 
-    /** A gamepad, or a joystick with X and Y axes: a fingerprint sensor's "joystick" has none. */
-    static boolean isGamepad(InputDevice device) {
-        if (device == null || device.isVirtual()) return false;
-        int sources = device.getSources();
-        if ((sources & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD) return true;
-        return (sources & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK &&
+    private static boolean systemKeys(InputDevice device) {
+        if (device == null) return false;
+        String name = device.getName();
+        name = name == null ? "" : name.toLowerCase(java.util.Locale.ROOT);
+        return name.contains("fingerprint") || name.startsWith("uinput-fpc") ||
+            name.startsWith("uinput-goodix") || name.contains("gpio-keys");
+    }
+
+    /** Built-in keys and composite keyboards can advertise GAMEPAD without any pad controls. */
+    static boolean hasPadControls(InputDevice device) {
+        if (device == null || device.isVirtual() || systemKeys(device)) return false;
+        if (device.supportsSource(InputDevice.SOURCE_JOYSTICK) &&
             device.getMotionRange(MotionEvent.AXIS_X, InputDevice.SOURCE_JOYSTICK) != null &&
-            device.getMotionRange(MotionEvent.AXIS_Y, InputDevice.SOURCE_JOYSTICK) != null;
+            device.getMotionRange(MotionEvent.AXIS_Y, InputDevice.SOURCE_JOYSTICK) != null) return true;
+        if (!device.supportsSource(InputDevice.SOURCE_GAMEPAD)) return false;
+        for (boolean supported : device.hasKeys(KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_B,
+                KeyEvent.KEYCODE_BUTTON_X, KeyEvent.KEYCODE_BUTTON_Y, KeyEvent.KEYCODE_BUTTON_START))
+            if (supported) return true;
+        return false;
+    }
+
+    static boolean isGamepad(InputDevice device) {
+        // A keyboard with a controller collection becomes a controller on an actual pad event.
+        return hasPadControls(device) && !KeyboardBindings.alphabeticDevice(device);
     }
 
     /** Sony's USB vendor ID is reliable on real pads; Android HID bridges may expose only their own ID. */
@@ -60,30 +80,20 @@ final class GamepadInput {
         return name.contains("dualsense") || name.contains("dualshock") || name.contains("playstation");
     }
 
-    static boolean attached() {
-        for (int id : InputDevice.getDeviceIds()) if (isGamepad(InputDevice.getDevice(id))) return true;
-        return false;
-    }
+    boolean present() { return present; }
 
-    static boolean externalInputAttached() {
-        boolean keyboard = false, mouse = false;
-        for (int id : InputDevice.getDeviceIds()) {
-            InputDevice device = InputDevice.getDevice(id);
-            if (device == null || device.isVirtual()) continue;
-            String name = device.getName();
-            name = name == null ? "" : name.toLowerCase(java.util.Locale.ROOT);
-            if (name.contains("fingerprint") || name.startsWith("uinput-fpc") || name.startsWith("uinput-goodix")) continue;
-            if (isGamepad(device)) return true;
-            keyboard |= device.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC;
-            mouse |= device.supportsSource(InputDevice.SOURCE_MOUSE) || device.supportsSource(InputDevice.SOURCE_TOUCHPAD);
+    /** Android may tag a pad's arrows DPAD, or a keyboard's arrows with composite source bits. */
+    private static boolean padDirection(KeyEvent event) {
+        InputDevice info = event.getDevice();
+        if (KeyboardBindings.alphabeticDevice(info)) {
+            int scan = event.getScanCode();
+            if (scan == 103 || scan == 105 || scan == 106 || scan == 108) return false; // evdev keyboard arrows
+            if (!event.isFromSource(InputDevice.SOURCE_GAMEPAD) && !event.isFromSource(InputDevice.SOURCE_JOYSTICK))
+                return false;
         }
-        return keyboard && mouse;
-    }
-
-    private static boolean fromGamepad(InputEvent event) {
-        int source = event.getSource();
-        return (source & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
-            (source & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK || isGamepad(event.getDevice());
+        boolean padSource = event.isFromSource(InputDevice.SOURCE_GAMEPAD) || event.isFromSource(InputDevice.SOURCE_JOYSTICK);
+        if (info == null || info.isVirtual()) return padSource;
+        return (padSource || event.isFromSource(InputDevice.SOURCE_DPAD)) && hasPadControls(info);
     }
 
     /** The XINPUT_GAMEPAD wButtons bit of a gamepad key; L2 and R2 are the triggers. */
@@ -138,27 +148,26 @@ final class GamepadInput {
     /** A gamepad button: true when used. BACK stays the activity's Escape; MODE, volume and media stay Android's. */
     boolean key(KeyEvent event) {
         int code = event.getKeyCode(), action = event.getAction();
-        if (!fromGamepad(event) || code == KeyEvent.KEYCODE_BACK ||
-            (action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP)) return false;
+        if (action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP) return false;
         int bit = button(code);
         boolean trigger = code == KeyEvent.KEYCODE_BUTTON_L2 || code == KeyEvent.KEYCODE_BUTTON_R2;
         if (bit == 0 && !trigger) return false;
+        if (systemKeys(event.getDevice()) || KeyboardBindings.mislabeledVk(event) != 0) return false;
+        if ((bit & 15) != 0 && !padDirection(event)) return false;
         note(event);
         if (event.getRepeatCount() > 0) return true;
         boolean down = action == KeyEvent.ACTION_DOWN && (event.getFlags() & KeyEvent.FLAG_CANCELED) == 0;
         if (code == KeyEvent.KEYCODE_BUTTON_L2) keyLeftTrigger = down ? 1 : 0;
         else if (code == KeyEvent.KEYCODE_BUTTON_R2) keyRightTrigger = down ? 1 : 0;
         else keys = down ? keys | bit : keys & ~bit;
-        present = true;
-        submit();
+        submitConnected();
         return true;
     }
 
     /** Sticks, analog triggers and a hat D-pad: true when used, so no DPAD key synthesis follows. */
     boolean motion(MotionEvent event) {
         if ((event.getSource() & InputDevice.SOURCE_JOYSTICK) != InputDevice.SOURCE_JOYSTICK ||
-            event.getActionMasked() != MotionEvent.ACTION_MOVE || !isGamepad(event.getDevice())) return false;
-        note(event);
+            event.getActionMasked() != MotionEvent.ACTION_MOVE || !hasPadControls(event.getDevice())) return false;
         leftX = raw(event, MotionEvent.AXIS_X); leftY = raw(event, MotionEvent.AXIS_Y);
         boolean standard = event.getDevice().getMotionRange(MotionEvent.AXIS_Z, InputDevice.SOURCE_JOYSTICK) != null &&
             event.getDevice().getMotionRange(MotionEvent.AXIS_RZ, InputDevice.SOURCE_JOYSTICK) != null;
@@ -168,9 +177,29 @@ final class GamepadInput {
         rightTrigger = Math.max(0, Math.max(raw(event, MotionEvent.AXIS_RTRIGGER), raw(event, MotionEvent.AXIS_GAS)));
         float hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X), hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y);
         hat = (hatX < -.5f ? PAD_LEFT : hatX > .5f ? PAD_RIGHT : 0) | (hatY < -.5f ? PAD_UP : hatY > .5f ? PAD_DOWN : 0);
+        // A newly registered joystick collection can send a neutral report while its keyboard is typing.
+        if (!present && hat == 0 && Math.abs(leftX) < .1f && Math.abs(leftY) < .1f &&
+            Math.abs(rightX) < .1f && Math.abs(rightY) < .1f && leftTrigger < .1f && rightTrigger < .1f) return true;
+        note(event);
+        submitConnected();
+        return true;
+    }
+
+    private void submitConnected() {
+        boolean arrived = !present;
         present = true;
         submit();
-        return true;
+        if (arrived) handler.post(connectionChanged);
+    }
+
+    void rescan() {
+        if (present && (device < 0 || InputDevice.getDevice(device) == null)) release(false);
+        for (int id : InputDevice.getDeviceIds()) attach(id);
+    }
+
+    void deviceRemoved(int id) {
+        if (present && device == id) release(false);
+        rescan();
     }
 
     /** A gamepad attached before its first event: the game sees a connected, neutral controller 0. */
@@ -180,8 +209,7 @@ final class GamepadInput {
         Log.i(TAG, "[pad] attached device " + id + " \"" + info.getName() + "\"");
         device = id;
         playStation = isPlayStation(info);
-        present = true;
-        submit();
+        submitConnected();
     }
 
     /** Focus, the surface or the device is gone: Android sends no further edges, so neutral. */
@@ -197,7 +225,7 @@ final class GamepadInput {
 
     void focus(boolean value) {
         focused = value;
-        if (!value) release(attached());
+        if (!value) release(present);
     }
 
     /** Left (strong, low-frequency) motor in the high 16 bits, right in the low 16, as XInput has them. */

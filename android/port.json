@@ -243,6 +243,118 @@
       }
     },
     {
+      "key": "panvk_jm_driver",
+      "type": "bool",
+      "default": "1",
+      "rendererSetting": true,
+      "title": {
+        "en": "PanVK: JM-patched driver",
+        "ru": "PanVK: драйвер с патчем JM"
+      },
+      "hint": {
+        "en": "Uses the bundled JM-patched PanVK driver. If the game crashes or reports DEVICE_LOST, turn this off to use the legacy driver, then restart the game. An imported driver takes priority. The launcher probe tests the legacy driver.",
+        "ru": "Использует встроенный драйвер PanVK с патчем JM. При вылетах или ошибке DEVICE_LOST выключите эту настройку для перехода на прежний драйвер и перезапустите игру. Импортированный драйвер имеет приоритет. Лаунчер проверяет прежний драйвер."
+      }
+    },
+    {
+      "key": "panvk_static_indices",
+      "type": "bool",
+      "default": "1",
+      "rendererSetting": true,
+      "title": {
+        "en": "PanVK: optimize static indices",
+        "ru": "PanVK: оптимизация статических индексов"
+      },
+      "hint": {
+        "en": "If the game crashes, reports DEVICE_LOST, or shows corrupted geometry, turn this off and restart the game.",
+        "ru": "При вылетах, ошибке DEVICE_LOST или искажениях геометрии выключите эту настройку и перезапустите игру."
+      }
+    },
+    {
+      "key": "panvk_batch_queries",
+      "type": "bool",
+      "default": "1",
+      "rendererSetting": true,
+      "title": {
+        "en": "PanVK: batch occlusion queries",
+        "ru": "PanVK: пакетные запросы видимости"
+      },
+      "hint": {
+        "en": "If the game crashes, hangs, or reports DEVICE_LOST, turn this off and restart the game.",
+        "ru": "При вылетах, зависаниях или ошибке DEVICE_LOST выключите эту настройку и перезапустите игру."
+      }
+    },
+    {
+      "key": "panvk_defer_clears",
+      "type": "bool",
+      "default": "1",
+      "rendererSetting": true,
+      "title": {
+        "en": "PanVK: defer offscreen clears",
+        "ru": "PanVK: отложенная очистка буферов"
+      },
+      "hint": {
+        "en": "If the game crashes, reports DEVICE_LOST, or shows rendering artifacts, turn this off and restart the game.",
+        "ru": "При вылетах, ошибке DEVICE_LOST или артефактах изображения выключите эту настройку и перезапустите игру."
+      }
+    },
+    {
+      "key": "panvk_early_queries",
+      "type": "bool",
+      "default": "1",
+      "rendererSetting": true,
+      "title": {
+        "en": "PanVK: read occlusion results early",
+        "ru": "PanVK: раннее чтение результатов видимости"
+      },
+      "hint": {
+        "en": "If the game hangs, reports DEVICE_LOST, or objects flicker, turn this off and restart the game.",
+        "ru": "При зависаниях, ошибке DEVICE_LOST или мерцании объектов выключите эту настройку и перезапустите игру."
+      }
+    },
+    {
+      "key": "vulkan_native_r32f",
+      "type": "bool",
+      "default": "1",
+      "rendererSetting": true,
+      "title": {
+        "en": "Vulkan: native R32F render targets",
+        "ru": "Vulkan: нативные буферы R32F"
+      },
+      "hint": {
+        "en": "Restart the game after changing this setting.",
+        "ru": "После изменения перезапустите игру."
+      }
+    },
+    {
+      "key": "vulkan_pipeline_reuse",
+      "type": "bool",
+      "default": "1",
+      "rendererSetting": true,
+      "title": {
+        "en": "Vulkan: reuse warmed pipelines",
+        "ru": "Vulkan: повторное использование подготовленных конвейеров"
+      },
+      "hint": {
+        "en": "Restart the game after changing this setting.",
+        "ru": "После изменения перезапустите игру."
+      }
+    },
+    {
+      "key": "vulkan_pipeline_warmup",
+      "type": "bool",
+      "default": "1",
+      "rendererSetting": true,
+      "title": {
+        "en": "Vulkan: background pipeline warmup",
+        "ru": "Vulkan: фоновая подготовка конвейеров"
+      },
+      "hint": {
+        "en": "Restart the game after changing this setting.",
+        "ru": "После изменения перезапустите игру."
+      }
+    },
+    {
       "key": "game_language",
       "type": "choice",
       "default": "int",

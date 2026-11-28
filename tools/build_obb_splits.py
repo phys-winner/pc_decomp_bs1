@@ -139,7 +139,7 @@ def main():
         if not obb.is_file():
             parser.error(f"Missing OBB: {obb}")
         receipt = build_split(obb, args.output / f"{part}.apk", split, base_manifest,
-            sdk / "build-tools/36.0.0", sdk / "platforms/android-36/android.jar",
+            sdk / "build-tools/37.0.0", sdk / "platforms/android-37.2/android.jar",
             signer_dir / signing["apksigner"], certificate, key)
         receipts.append(receipt)
     print(json.dumps(receipts, indent=2))

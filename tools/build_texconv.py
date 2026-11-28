@@ -4,7 +4,7 @@ libtexconv.so: android/texconv/bioshock_tex.cpp (BioShock's packages and bulk fi
 the UT3/The Void ports (android/texconv/codec.cpp, astcenc with NEON, etcpak), loaded by
 org.bioshock.port.TextureConverter in the launcher process.  bioshock-tex: the same converter as a command
 (TEXCONV_CLI) for `adb shell` checks against the game folder or a stored ZIP on a device.  Both link android/host/zipmount.c, the
-game's reader of the launcher's archive index.  Needs NDK 27.2 (ANDROID_NDK_HOME).
+game's reader of the launcher's archive index.  Uses NDK r30 by default (ANDROID_NDK_HOME).
 """
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -16,7 +16,7 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "build/texconv"
 SDK = Path(os.environ.get("ANDROID_SDK_ROOT", Path.home() / "AppData/Local/Android/Sdk"))
-NDK = Path(os.environ.get("ANDROID_NDK_HOME", SDK / "ndk/27.2.12479018"))
+NDK = Path(os.environ.get("ANDROID_NDK_HOME", SDK / "ndk/30.0.16248370"))
 CXX = NDK / "toolchains/llvm/prebuilt/windows-x86_64/bin/clang++.exe"
 CC = NDK / "toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe"
 ASTC = ["-DASTCENC_NEON=1", "-DASTCENC_SVE=0", "-DASTCENC_SSE=0", "-DASTCENC_AVX=0", "-DASTCENC_POPCNT=0", "-DASTCENC_F16C=0"]
@@ -30,8 +30,8 @@ def sha(path):
 
 
 def main():
-    if "27." not in str(NDK):
-        raise SystemExit(f"NDK 27.2 is required (ANDROID_NDK_HOME is {NDK})")
+    if not CXX.is_file() or not CC.is_file():
+        raise SystemExit(f"NDK Clang tools not found under {NDK}")
     manifest = ROOT / "dependencies-textures.json"
     pins = json.loads(manifest.read_text())["sources"]
     for name, digest in pins.items():

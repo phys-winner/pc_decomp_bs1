@@ -69,7 +69,7 @@ class Canvas {
 class PortPreferences{String language="RUS";String getString(String key,String fallback){return language;}}
 public class EditorCaptionBoundsCheck {
     final Paint paint;final Rect safe=new Rect(),editorTextBounds=new Rect();
-    Font editorFont;float dp;int w,h;boolean playing=true;PortPreferences prefs=new PortPreferences();
+    Font editorFont;float dp;int w,h;boolean playing=true,reloadRadial,reloadDoubleTap;PortPreferences prefs=new PortPreferences();
     EditorCaptionBoundsCheck(Font f){editorFont=f;paint=new Paint(f);}
     int getWidth(){return w;}int getHeight(){return h;}PortPreferences preferences(){return prefs;}
     /* PRODUCTION METHODS */

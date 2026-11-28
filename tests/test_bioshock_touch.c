@@ -33,6 +33,7 @@ static int owned=1;
 static int axis_calls,allocations,change_scene,fail_allocation;
 static float brightness_bounds[4] = {50, 5, 100, 10};
 static float settings_row = NAN, settings_page, settings_frame = 9, settings_section = 8;
+static unsigned settings_mask = (1u << 3) | (1u << 7);
 static float settings_mouse[2] = {1032, 416}, settings_modal = 1;
 static float settings_hit[4] = {781.525f, 364.8999f, 1061.775f, 448.9012f};
 static int variable_failure;
@@ -73,12 +74,17 @@ uint32_t void_call_guest_this(uint32_t address,uint32_t self,int nargs,const uin
         else if(!strcmp(GPTR(args[0]),"ConfirmBox._currentframe"))value=settings_modal;
         else if(!strcmp(GPTR(args[0]),"_xmouse"))value=settings_mouse[0];
         else if(!strcmp(GPTR(args[0]),"_ymouse"))value=settings_mouse[1];
-        else if(!strncmp(GPTR(args[0]),"PortFovSlider",sizeof("PortFovSlider")-1)) {
+        else if(!strcmp(GPTR(args[0]),"PortSliderMask"))value=(float)settings_mask;
+        else if(!strncmp(GPTR(args[0]),"PortSettingSlider_",sizeof("PortSettingSlider_")-1)) {
             const char *hit_fields[]={"left","top","right","bottom"};
-            int row;char field[16];assert(sscanf(GPTR(args[0]),"PortFovSlider%d_%15s",&row,field)==2);
-            assert(row==3||row==7);
-            float hit[]={row==3?260:720,452,row==3?560:1020,506};
-            for(int i=0;i<4;++i)if(!strcmp(field,hit_fields[i]))value=hit[i];
+            const float hit[]={-150,-28,150,26};
+            for(int i=0;i<4;++i)if(!strcmp(GPTR(args[0])+sizeof("PortSettingSlider_")-1,hit_fields[i]))value=hit[i];
+        }
+        else if(!strncmp(GPTR(args[0]),"PortPanel.Row",sizeof("PortPanel.Row")-1)) {
+            int row;char field[16];assert(sscanf(GPTR(args[0]),"PortPanel.Row%d.%15s",&row,field)==2);
+            assert((settings_mask & (1u << row)) != 0);
+            if(!strcmp(field,"_x"))value=settings_page==6?640:row==7?870:410;
+            if(!strcmp(field,"_y"))value=settings_page==6?300:row==0?312:480;
         }
         else if(!strncmp(GPTR(args[0]),"PortSlider",sizeof("PortSlider")-1)) {
             const char *hit_fields[]={"left","top","right","bottom"};
@@ -347,6 +353,9 @@ int main(void)
     settings_page=1;settings_mouse[0]=410;settings_mouse[1]=480;assert(void_touch_ui_control()==(1|4));
     settings_mouse[0]=870;assert(void_touch_ui_control()==(1|4));
     settings_mouse[0]=640;assert(void_touch_ui_control()==1); // The gap between FOV sliders belongs to neither.
+    settings_page=6;settings_mask=1;settings_mouse[0]=640;settings_mouse[1]=300;
+    assert(void_touch_ui_control()==(1|4));
+    settings_mouse[1]=370;assert(void_touch_ui_control()==1); // A neighboring non-slider row.
     settings_page=0;
     const int pages[]={7,7,7,8,9,9,9,10};
     const float points[][2]={{1032,516},{1032,616},{600,220},{600,230},{1032,516},{1032,616},{600,230},{600,230}};

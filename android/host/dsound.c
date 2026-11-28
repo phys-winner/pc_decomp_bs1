@@ -303,6 +303,19 @@ static void start_mixer(void)
 /* ------------------------------------------------------------- buffers */
 static void_com_class buffer_class, ds3d_class, notify_class, listener_class;
 
+/* Facets share the parent's reference count, but each has its own guest
+ * wrapper and COM table slot. They are embedded, so unregister them without
+ * freeing their host address when the last parent reference goes away. */
+static void facet_destroy(void_com_object *o) { (void)o; }
+
+static void facet_unregister(facet_t *facet)
+{
+    if (!facet->com.guest) return;
+    facet->com.refs = 1;
+    facet->com.destroy = facet_destroy;
+    void_com_release(&facet->com);
+}
+
 static void buffer_destroy(void_com_object *o)
 {
     dsbuf_t *b = (dsbuf_t *)o;
@@ -310,6 +323,8 @@ static void buffer_destroy(void_com_object *o)
     pthread_mutex_lock(&mix_lock);
     for (dsbuf_t **p = &buffers; *p; p = &(*p)->next) if (*p == b) { *p = b->next; break; }
     pthread_mutex_unlock(&mix_lock);
+    facet_unregister(&b->f3d);
+    facet_unregister(&b->notify);
     if (b->data) void_gfree(b->data);
     free(b);
 }

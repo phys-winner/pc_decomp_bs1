@@ -40,16 +40,19 @@ void_fn void_dispatch_find(uint32_t a) { assert(a==0x10A65370);return sub_10A653
 void void_dispatch_add(uint32_t a,void_fn f) { assert(a==0x10A65370);registered=f; }
 uint32_t void_gstrdup(const char *s) {
     if(fail_allocation && --fail_allocation==0)return 0;
-    assert(strlen(s)<0x2000 && serial<256);
+    assert(strlen(s)<0x2000 && serial<512);
     uint32_t a=0x500000+(serial++)*0x2000;strcpy(GPTR(a),s);++active_allocations;return a;
 }
 void void_gfree(uint32_t a) { assert(a>=0x500000 && active_allocations>0);--active_allocations; }
 uint32_t void_call_guest(uint32_t a,int n,const uint32_t *args,int pop) {
     assert(owned && a==0x10A66CD0 && args[0]==MOVIE && !pop);
     strcpy(last_method,GPTR(args[1]));
-    assert((n==3 && (!strcmp(last_method,"PortOpenAdditional") || !strcmp(last_method,"PortOpenControls")) && !*(char *)GPTR(args[2])) ||
+    assert((n==4 && (!strcmp(last_method,"PortTouchRadialDrive") || !strcmp(last_method,"PortTouchRadialClose") ||
+                     !strcmp(last_method,"PortTouchRadialEnd")) && !strcmp(GPTR(args[2]),"%s")) ||
+           (n==3 && (!strcmp(last_method,"PortOpenAdditional") || !strcmp(last_method,"PortOpenControls")) && !*(char *)GPTR(args[2])) ||
            (n==5 && (!strcmp(last_method,"PortSet") || !strcmp(last_method,"PortLanguage") ||
                      !strcmp(last_method,"PortGraphicsSet")) && !strcmp(GPTR(args[2]),"%s,%s")));
+    if(n==4){strcpy(last_key,GPTR(args[3]));assert(args[4]==0);}
     if(n==5){strcpy(last_key,GPTR(args[3]));strcpy(last_value,GPTR(args[4]));}
     ++guest_calls;memset(&live,0xA5,sizeof live);memset(g_st_win,0x5A,sizeof g_st_win);
     memset(g_st_i64_win,0xA5,sizeof g_st_i64_win);g_fp_sp=17;return 0;
@@ -77,17 +80,19 @@ int main(void) {
     assert(context_calls==1 && !backend_calls && !original_calls);
     fs("PortTouchContext","0");assert(context_calls==2 && context_value==0);
     fs("ResumeSelected","");assert(original_calls==1 && !backend_calls && g_esp==STACK);
-    fs("PortSettings","refresh");assert(backend_calls==37 && guest_calls==40 && !active_allocations && !relayouts && hdr_wanted==0);
-    assert(g_eax==0 && g_esp==STACK+4 && !strcmp(last_key,"cheats"));
-    fs("PortSettings","renderer=gles");assert(backend_calls==38 && !strcmp(last_value,"gles") && !relayouts);
+    fs("PortSettings","refresh");assert(backend_calls==39 && guest_calls==42 && !active_allocations && !relayouts && hdr_wanted==0);
+    assert(g_eax==0 && g_esp==STACK+4 && !strcmp(last_key,"reloadRadial"));
+    fs("PortSettings","renderer=gles");assert(backend_calls==40 && !strcmp(last_value,"gles") && !relayouts);
     fs("PortSettings","fpsChoices=60");fs("PortSettings","unknown=1");fs("PortSettings","renderer");
-    assert(backend_calls==38);
-    MEM32(MOVIE+268)=0;fs("PortSettings","renderer=gles");assert(backend_calls==38);setup();
-    fs("PortSettings","editLayout=1");assert(backend_calls==39 && !strcmp(last_key,"editLayout"));
-    fs("PortSettings","uiScale=1.2");assert(backend_calls==40 && relayouts==1 && !strcmp(last_value,"1.2"));
-    fs("PortSettings","touchMore=1");assert(backend_calls==41 && relayouts==1 && !strcmp(last_key,"touchMore"));
-    fs("PortSettings","hdr=1");assert(backend_calls==42 && hdr_wanted==1 && relayouts==1);
-    fs("PortSettings","hdr=0");assert(backend_calls==43 && hdr_wanted==0);
+    assert(backend_calls==40);
+    MEM32(MOVIE+268)=0;fs("PortSettings","renderer=gles");assert(backend_calls==40);setup();
+    fs("PortSettings","editLayout=1");assert(backend_calls==41 && !strcmp(last_key,"editLayout"));
+    fs("PortSettings","uiScale=1.2");assert(backend_calls==42 && relayouts==1 && !strcmp(last_value,"1.2"));
+    fs("PortSettings","touchMore=1");assert(backend_calls==43 && relayouts==1 && !strcmp(last_key,"touchMore"));
+    fs("PortSettings","hdr=1");assert(backend_calls==44 && hdr_wanted==1 && relayouts==1);
+    fs("PortSettings","hdr=0");assert(backend_calls==45 && hdr_wanted==0);
+
+    fs("PortSettings","reloadRadial=1");assert(backend_calls==46 && !strcmp(last_key,"reloadRadial") && !strcmp(last_value,"1"));
 
     void_regs expected;memset(&expected,0x36,sizeof expected);memcpy(&live,&expected,sizeof live);
     double saved[RECOMP_X87_SLOTS];int64_t integers[RECOMP_X87_SLOTS];
@@ -97,6 +102,18 @@ int main(void) {
     assert(!memcmp(&live,&expected,sizeof live) && g_fp_sp==128 && !memcmp(saved,g_st_win,sizeof saved) &&
            !memcmp(integers,g_st_i64_win,sizeof integers) && !active_allocations);
     assert(!memcmp(&live,&expected,sizeof live) && g_fp_sp==128 && !active_allocations);
+    /* Actual crashing signatures: held wheel drive and release/cancel use one argument. */
+    const char *radial_methods[]={"PortTouchRadialDrive","PortTouchRadialClose","PortTouchRadialEnd"};
+    for(unsigned method=0;method<3;++method)for(int mode=0;mode<2;++mode){
+        void_bioshock_movie_call(MOVIE,radial_methods[method],mode ? "1" : "0",NULL);
+        assert(!strcmp(last_method,radial_methods[method]) && !strcmp(last_key,mode ? "1" : "0"));
+        assert(!memcmp(&live,&expected,sizeof live) && g_fp_sp==128 && !active_allocations &&
+               !memcmp(saved,g_st_win,sizeof saved) && !memcmp(integers,g_st_i64_win,sizeof integers));
+    }
+    int radial_calls=guest_calls;
+    for(int i=1;i<=3;++i){fail_allocation=i;
+        void_bioshock_movie_call(MOVIE,"PortTouchRadialDrive","0",NULL);
+        assert(guest_calls==radial_calls && !active_allocations && !memcmp(&live,&expected,sizeof live));}
     int calls=guest_calls;
     for(int i=1;i<=4;++i){fail_allocation=i;void_bioshock_movie_call(MOVIE,"PortSet","renderer","gles");
         assert(guest_calls==calls && !active_allocations && !memcmp(&live,&expected,sizeof live));}

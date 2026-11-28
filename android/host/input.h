@@ -23,6 +23,9 @@ void void_input_mouse_move(int dx, int dy);
 void void_input_mouse_warp(int x, int y);   /* absolute pointer with matching DirectInput motion */
 void void_input_mouse_button(int button, int down);
 void void_input_mouse_wheel(int delta);
+int void_input_physical_mouse(uint64_t context, int absolute, float x, float y, int inside,
+                              unsigned buttons, int wheel);
+void void_input_physical_release(int keyboard);
 /* Last physical pointer position and age; untouched by guest SetCursorPos. */
 int void_input_pointer(uint32_t *x, uint32_t *y, uint64_t *moved_ns);
 

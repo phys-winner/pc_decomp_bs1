@@ -112,6 +112,38 @@ static int save_guard_enabled(void)
     return !guard || strcmp(guard, "0");
 }
 
+/* The profile's save tree: SaveGames and everything below it (slots' staging folders, the port's
+ * .backup/.trash/damaged folders). */
+static int save_tree_path(const char *path)
+{
+    static const char folder[] = "/Documents/Bioshock/SaveGames";
+    if (!path || !under(path, data_root)) return 0;
+    const char *relative = path + strlen(data_root);
+    size_t n = sizeof folder - 1;
+    return !strncasecmp(relative, folder, n) && (!relative[n] || relative[n] == '/');
+}
+
+/* "[save-fs]": what the guest does to the save tree (bounded), the evidence for save-loss reports. */
+static void save_fs_log(const char *operation, const char *path, const char *detail)
+{
+    static unsigned lines;
+    if (!save_tree_path(path) || __atomic_fetch_add(&lines, 1, __ATOMIC_RELAXED) >= 1500) return;
+    void_log("[save-fs] %s %s%s%s", operation, path + strlen(data_root), detail && *detail ? " " : "", detail ? detail : "");
+}
+
+/* QA only. Hold a writer at a named phase even if another host signal interrupts the sleep. */
+static void save_stall(const char *phase)
+{
+    const char *value = getenv("BIOSHOCK_SAVE_STALL");
+    size_t length = strlen(phase);
+    if (!value || strncmp(value, phase, length) || (value[length] && value[length] != ':')) return;
+    long milliseconds = value[length] ? atol(value + length + 1) : 30000;
+    if (milliseconds <= 0 || milliseconds > 600000) milliseconds = 30000;
+    void_log("[save-stall] %s for %ld ms", phase, milliseconds);
+    struct timespec remaining = { milliseconds / 1000, (milliseconds % 1000) * 1000000 };
+    while (nanosleep(&remaining, &remaining) && errno == EINTR) { }
+}
+
 static pthread_mutex_t save_path_lock = PTHREAD_MUTEX_INITIALIZER;
 
 extern const char *void_bioshock_save_damage(FILE *, uint64_t, int *);
@@ -164,17 +196,34 @@ static int save_quarantine(const char *path, char *target, size_t capacity)
     return rename(path, target) ? errno : 0;
 }
 
+static int save_restore_previous(const char *path);
+
+/* An error that says nothing about the file: it is retried, and never quarantines a save. */
+static int save_transient_error(int error)
+{
+    return error == EMFILE || error == ENFILE || error == ENOMEM || error == EIO || error == EINTR ||
+           error == EAGAIN || error == EBUSY;
+}
+
 /* Runs during FindFirstFile, before the guest opens the paths in this list.
- * A confirmed damaged file stays omitted even if storage refuses the move. */
+ * A confirmed damaged file stays omitted even if storage refuses the move; when an earlier copy of the
+ * slot is in the trash it takes the damaged one's place. */
 static int save_skip_damaged(const char *path)
 {
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    int fd = -1;
     struct stat before, current;
     const char *damage = NULL;
-    int error;
-    if (fd < 0 || fstat(fd, &before)) error = errno;
-    else if (!S_ISREG(before.st_mode)) error = EINVAL;
-    else error = save_validate_fd(fd, &before, &damage);
+    int error = 0;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (fd >= 0) close(fd);
+        damage = NULL;
+        fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (fd < 0 || fstat(fd, &before)) error = errno;
+        else if (!S_ISREG(before.st_mode)) error = EINVAL;
+        else error = save_validate_fd(fd, &before, &damage);
+        if (!error || !save_transient_error(error)) break;
+        usleep(20000);
+    }
     if (!error && damage) {
         char target[4096];
         pthread_mutex_lock(&save_path_lock);
@@ -182,13 +231,369 @@ static int save_skip_damaged(const char *path)
         else if (!save_same_file(&before, &current)) error = EAGAIN;
         else error = save_quarantine(path, target, sizeof target);
         pthread_mutex_unlock(&save_path_lock);
-        if (!error) void_log("[save] quarantined %s -> %s (%s)", path, target, damage);
-        else void_log("[save] skipped %s (%s); quarantine failed: %s", path, damage, strerror(error));
+        if (!error) {
+            void_log("[save] quarantined %s -> %s (%s)", path, target, damage);
+            if (save_restore_previous(path)) { if (fd >= 0) close(fd); return 0; }
+        } else void_log("[save] skipped %s (%s); quarantine failed: %s", path, damage, strerror(error));
     } else if (error && error != ENOENT) {
-        void_log("[save] skipped unreadable %s: %s", path, strerror(error));
+        void_log("[save] could not validate %s: %s", path, strerror(error));
     }
     if (fd >= 0) close(fd);
-    return error || damage;
+    return damage != NULL || error == ENOENT;
+}
+
+/* Keep overwrites visible until the new slot is durable. Only the engine's
+ * explicit DeleteSave action may hide a slot without committing a new save. */
+static _Thread_local int save_delete_intent;
+static _Thread_local char save_replaced[2048];
+
+void void_bioshock_save_delete_intent(int intent);
+void void_bioshock_save_delete_intent(int intent)
+{
+    save_delete_intent = intent;
+    if (intent) save_replaced[0] = 0;
+}
+
+void void_bioshock_save_overwrite_end(void);
+void void_bioshock_save_overwrite_end(void)
+{
+    save_replaced[0] = 0;
+}
+
+static int profile_header_path(const char *path)
+{
+    static const char folder[] = "/Documents/Bioshock/SaveGames/";
+    const char *name = strrchr(path, '/');
+    const char *extension = name ? strrchr(name + 1, '.') : NULL;
+    if (!extension || strcasecmp(extension, ".bsh") || !under(path, data_root)) return 0;
+    const char *relative = path + strlen(data_root);
+    return (size_t)(name - relative) == sizeof folder - 2 && !strncasecmp(relative, folder, sizeof folder - 1);
+}
+
+/* The guest must never enumerate or recurse into port-owned recovery data. */
+static int save_private_path(const char *path)
+{
+    if (!save_tree_path(path)) return 0;
+    const char *relative = path + strlen(data_root) + sizeof "/Documents/Bioshock/SaveGames" - 1;
+    if (!*relative) return 0;
+    ++relative;
+    static const char *const folders[] = {".trash", "damaged"};
+    for (size_t i = 0; i < sizeof folders / sizeof *folders; ++i) {
+        size_t length = strlen(folders[i]);
+        if (!strncasecmp(relative, folders[i], length) && (!relative[length] || relative[length] == '/')) return 1;
+    }
+    const char *name = strrchr(relative, '/');
+    return !strncasecmp(name ? name + 1 : relative, ".bioshock-save", 14);
+}
+
+static int save_write_kind(const char *path)
+{
+    if (profile_save_path(path)) return 1;
+    if (profile_header_path(path)) return 2;
+    if (save_tree_path(path)) return 3;
+    static const char working[] = "/AppData/Roaming/Bioshock/MEMORY/CurrentGame/";
+    return under(path, data_root) && !strncasecmp(path + strlen(data_root), working, sizeof working - 1) ? 3 : 0;
+}
+
+static int save_sync_directory(const char *directory)
+{
+    int fd = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return errno;
+    int error = fsync(fd) ? errno : 0;
+    close(fd);
+    if (error == EINVAL || error == EOPNOTSUPP) return 0;
+    if (error) void_log("[save] directory sync failed for %s: %s", directory, strerror(error));
+    return error;
+}
+
+/* "<saves>/.trash/<state>-<ms>-<n>-<name>" for a file directly in the saves folder. */
+static int save_trash_path(const char *saves, const char *state, const char *name, char *out, size_t capacity)
+{
+    static unsigned sequence;
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    int length = snprintf(out, capacity, "%s/.trash/%s-%013lld-%03u-%s", saves, state,
+                          (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000,
+                          __atomic_fetch_add(&sequence, 1, __ATOMIC_RELAXED) % 1000u, name);
+    return length < 0 || (size_t)length >= capacity ? ENAMETOOLONG : 0;
+}
+
+static int save_trash_make(const char *saves)
+{
+    char trash[2048];
+    int length = snprintf(trash, sizeof trash, "%s/.trash", saves);
+    if (length < 0 || length >= (int)sizeof trash) return ENAMETOOLONG;
+    if (mkdir(trash, 0775) && errno != EEXIST) return errno;
+    return 0;
+}
+
+/* The state ("pending", "done", "tmp"), time and original name of a trash entry; NULL if it is none. */
+static const char *save_trash_entry(const char *entry, char *state, size_t capacity, long long *milliseconds)
+{
+    const char *dash = strchr(entry, '-');
+    if (!dash || (size_t)(dash - entry) >= capacity) return NULL;
+    char *end = NULL;
+    long long value = strtoll(dash + 1, &end, 10);
+    if (end != dash + 14 || end[0] != '-' || end[1] < '0' || end[1] > '9' || end[2] < '0' || end[2] > '9' ||
+        end[3] < '0' || end[3] > '9' || end[4] != '-' || !end[5]) return NULL;
+    snprintf(state, capacity, "%.*s", (int)(dash - entry), entry);
+    if (milliseconds) *milliseconds = value;
+    return end + 5;
+}
+
+static int save_names_compare(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+
+/* Names of a folder's entries, sorted; the caller frees them with save_free_names. */
+static char **save_folder_names(const char *folder, int *count)
+{
+    char **names = NULL;
+    int capacity = 0;
+    *count = 0;
+    DIR *directory = opendir(folder);
+    if (!directory) return NULL;
+    struct dirent *entry;
+    while ((entry = readdir(directory))) {
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        if (*count == capacity) {
+            capacity = capacity ? capacity * 2 : 16;
+            char **grown = (char **)realloc(names, sizeof *names * (size_t)capacity);
+            if (!grown) break;
+            names = grown;
+        }
+        names[*count] = strdup(entry->d_name);
+        if (names[*count]) ++*count;
+    }
+    closedir(directory);
+    if (*count) qsort(names, (size_t)*count, sizeof *names, save_names_compare);
+    return names;
+}
+
+static void save_free_names(char **names, int count)
+{
+    for (int i = 0; i < count; ++i) free(names[i]);
+    free(names);
+}
+
+/* Caller holds save_path_lock. The recovered slot keeps its original name in trash. */
+static int save_soft_delete(const char *path)
+{
+    const char *name = strrchr(path, '/') + 1;
+    char saves[2048], target[4096], trash[4096];
+    snprintf(saves, sizeof saves, "%.*s", (int)(name - path - 1), path);
+    snprintf(trash, sizeof trash, "%s/.trash", saves);
+    int error = save_trash_make(saves);
+    if (!error) error = save_trash_path(saves, "done", name, target, sizeof target);
+    if (!error && rename(path, target)) error = errno;
+    if (!error) {
+        save_sync_directory(trash);
+        save_sync_directory(saves);
+        void_log("[save] %s moved to %s (recoverable)", path, target);
+    }
+    return error;
+}
+
+static int save_delete_slot(const char *path)
+{
+    if (!save_delete_intent) {
+        void_log("[save] refused unexpected slot deletion: %s", path);
+        return EACCES;
+    }
+    pthread_mutex_lock(&save_path_lock);
+    int error = 0;
+    if (save_delete_intent == 1) {
+        struct stat st;
+        if (lstat(path, &st)) error = errno;
+        else if (!S_ISREG(st.st_mode) || save_replaced[0]) error = EACCES;
+        else {
+            snprintf(save_replaced, sizeof save_replaced, "%s", path);
+            void_log("[save] keeping %s visible until its replacement commits", path);
+        }
+    } else {
+        error = save_soft_delete(path);
+    }
+    pthread_mutex_unlock(&save_path_lock);
+    if (!error && save_delete_intent == 1) save_stall("deleted");
+    return error;
+}
+
+static int save_copy_contents(int in, int out)
+{
+    char buffer[16384];
+    for (;;) {
+        ssize_t got = read(in, buffer, sizeof buffer);
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) return errno;
+        if (!got) return 0;
+        for (ssize_t offset = 0; offset < got;) {
+            ssize_t put = write(out, buffer + offset, (size_t)(got - offset));
+            if (put < 0 && errno == EINTR) continue;
+            if (put <= 0) return put ? errno : EIO;
+            offset += put;
+        }
+    }
+}
+
+/* The previous copy of a slot that a commit replaces: a hard link, else a copy, in the trash as done.
+ * Caller holds save_path_lock. */
+static int save_keep_previous(const char *path)
+{
+    const char *name = strrchr(path, '/') + 1;
+    char saves[2048], target[4096], partial[4096], trash[4096];
+    snprintf(saves, sizeof saves, "%.*s", (int)(name - path - 1), path);
+    struct stat st;
+    if (lstat(path, &st)) return errno == ENOENT ? 0 : errno;
+    if (!S_ISREG(st.st_mode)) return EACCES;
+    int error = save_trash_make(saves);
+    if (!error) error = save_trash_path(saves, "done", name, target, sizeof target);
+    if (error) return error;
+    snprintf(trash, sizeof trash, "%s/.trash", saves);
+    if (!link(path, target)) return save_sync_directory(trash);
+    if (errno == ENOENT) return 0;
+    snprintf(partial, sizeof partial, "%s/.trash/tmp-%013d-000-%s", saves, 0, name);
+    int in = open(path, O_RDONLY | O_CLOEXEC);
+    if (in < 0) return errno == ENOENT ? 0 : errno;
+    int out = open(partial, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (out < 0) { error = errno; close(in); return error; }
+    error = save_copy_contents(in, out);
+    if (!error && fsync(out)) error = errno;
+    if (close(out) && !error) error = errno;
+    close(in);
+    if (!error && rename(partial, target)) error = errno;
+    if (error) unlink(partial);
+    else error = save_sync_directory(trash);
+    return error;
+}
+
+static int save_file_valid(const char *path)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    struct stat st;
+    const char *damage = NULL;
+    int error;
+    if (fd < 0 || fstat(fd, &st)) error = errno;
+    else if (!S_ISREG(st.st_mode) || !st.st_size) error = EINVAL;
+    else error = save_validate_fd(fd, &st, &damage);
+    if (fd >= 0) close(fd);
+    return !error && !damage;
+}
+
+/* The newest valid earlier copy of a slot from the trash takes the missing or damaged slot's place. */
+static int save_restore_previous(const char *path)
+{
+    const char *name = strrchr(path, '/') + 1;
+    char saves[2048], trash[2560], from[4096], state[16];
+    snprintf(saves, sizeof saves, "%.*s", (int)(name - path - 1), path);
+    snprintf(trash, sizeof trash, "%s/.trash", saves);
+    int count = 0, restored = 0;
+    char **names = save_folder_names(trash, &count);
+    pthread_mutex_lock(&save_path_lock);
+    struct stat st;
+    int missing = lstat(path, &st) && errno == ENOENT;
+    for (int i = count - 1; missing && i >= 0 && !restored; --i) {
+        const char *original = save_trash_entry(names[i], state, sizeof state, NULL);
+        if (!original || strcmp(original, name) || !strcmp(state, "tmp")) continue;
+        snprintf(from, sizeof from, "%s/%s", trash, names[i]);
+        if (!save_file_valid(from) || rename(from, path)) continue;
+        void_log("[save] %s replaced by its previous copy %s", path, names[i]);
+        restored = 1;
+    }
+    pthread_mutex_unlock(&save_path_lock);
+    save_free_names(names, count);
+    return restored;
+}
+
+static long long save_mtime_ms(const char *path)
+{
+    struct stat st;
+    return lstat(path, &st) ? -1 : (long long)st.st_mtim.tv_sec * 1000 + st.st_mtim.tv_nsec / 1000000;
+}
+
+/* One interrupted writer's pending file: a valid .bsb is published (the slot it replaces, if any, is
+ * kept); anything else is kept in damaged/. Caller holds save_path_lock. Returns 1 if a save came back. */
+static int save_recover_pending(const char *saves, const char *entry)
+{
+    static const char prefix[] = ".bioshock-save", suffix[] = ".pending";
+    char path[4096], target[4096], kept[4096], name[512] = "";
+    struct stat st;
+    size_t length = strlen(entry);
+    snprintf(path, sizeof path, "%s/%s", saves, entry);
+    if (lstat(path, &st) || !S_ISREG(st.st_mode)) return 0;
+    if (!st.st_size) { unlink(path); return 0; }
+    /* ".bioshock-save.<name>.<random>.pending"; the older ".bioshock-save-<random>.pending" names no slot. */
+    if (entry[sizeof prefix - 1] == '.') {
+        const char *body = entry + sizeof prefix;
+        size_t body_length = length - sizeof prefix - (sizeof suffix - 1);
+        const char *dot = body_length > 7 ? memrchr(body, '.', body_length) : NULL;
+        if (dot && (size_t)(dot - body) < sizeof name) snprintf(name, sizeof name, "%.*s", (int)(dot - body), body);
+    } else if (save_file_valid(path)) {
+        snprintf(name, sizeof name, "recovered-%.6s.bsb", entry + sizeof prefix);
+    }
+    size_t n = strlen(name);
+    if (n >= 4 && !strcasecmp(name + n - 4, ".bsh")) { unlink(path); return 0; }   /* a marker, no save */
+    if (n < 5 || strcasecmp(name + n - 4, ".bsb") || strchr(name, '/') || !save_file_valid(path)) {
+        if (!save_quarantine(path, kept, sizeof kept)) void_log("[save] interrupted write %s kept as %s", path, kept);
+        return 0;
+    }
+    snprintf(target, sizeof target, "%s/%s", saves, name);
+    if (!lstat(target, &st)) {
+        if (save_mtime_ms(path) <= save_mtime_ms(target)) {          /* the slot on disk is the newer one */
+            if (!save_trash_make(saves) && !save_trash_path(saves, "done", name, kept, sizeof kept) && !rename(path, kept))
+                void_log("[save] interrupted write %s kept as %s", path, kept);
+            return 0;
+        }
+        if (save_keep_previous(target)) return 0;
+    }
+    int fd = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return 0;
+    int result = fsync(fd);
+    close(fd);
+    if (result) return 0;
+    if (rename(path, target)) { void_log("[save] cannot recover %s: %s", path, strerror(errno)); return 0; }
+    void_log("[save] recovered %s from an interrupted write", target);
+    return 1;
+}
+
+/* Recover interrupted writers and pending deletions left by earlier builds. */
+int void_bioshock_save_recover(const char *saves);
+int void_bioshock_save_recover(const char *saves)
+{
+    static const char prefix[] = ".bioshock-save", suffix[] = ".pending";
+    char path[4096], target[4096], trash[2048], state[16];
+    int count = 0, recovered = 0;
+    struct stat st;
+    char **names = save_folder_names(saves, &count);
+    pthread_mutex_lock(&save_path_lock);
+    for (int i = 0; i < count; ++i) {
+        size_t length = strlen(names[i]);
+        int pending = length > sizeof prefix + sizeof suffix && !strncmp(names[i], prefix, sizeof prefix - 1) &&
+                      !strcmp(names[i] + length - (sizeof suffix - 1), suffix);
+        int header = length > 4 && !strcasecmp(names[i] + length - 4, ".bsh");
+        if (!pending && !header) continue;
+        snprintf(path, sizeof path, "%s/%s", saves, names[i]);
+        if (header) unlink(path);
+        else recovered += save_recover_pending(saves, names[i]);
+    }
+    save_free_names(names, count);
+    snprintf(trash, sizeof trash, "%s/.trash", saves);
+    names = save_folder_names(trash, &count);
+    for (int i = count - 1; i >= 0; --i) {
+        snprintf(path, sizeof path, "%s/%s", trash, names[i]);
+        const char *original = save_trash_entry(names[i], state, sizeof state, NULL);
+        if (!original) continue;
+        if (!strcmp(state, "tmp")) { unlink(path); continue; }
+        size_t n = strlen(original);
+        snprintf(target, sizeof target, "%s/%s", saves, original);
+        if (n < 5 || strcasecmp(original + n - 4, ".bsb") || !lstat(target, &st)) continue;
+        if (strcmp(state, "pending") || !save_file_valid(path)) continue;
+        if (rename(path, target)) { void_log("[save] cannot restore %s: %s", target, strerror(errno)); continue; }
+        void_log("[save] restored %s: it was deleted by a save that never committed", target);
+        ++recovered;
+    }
+    save_free_names(names, count);
+    if (!stat(trash, &st)) save_sync_directory(trash);
+    save_sync_directory(saves);
+    pthread_mutex_unlock(&save_path_lock);
+    return recovered;
 }
 
 static int profile_configuration(const char *path)
@@ -901,6 +1306,17 @@ static int resolve_below(char *host, size_t cap, const char *root, const char *r
     return ok && leaf;
 }
 
+/* Start-up repair of the profile's saves after a kill during a save (see "save safety"). */
+void void_files_recover_saves(void)
+{
+    char saves[2048];
+    int parent = 0;
+    if (!save_guard_enabled() || resolve_below(saves, sizeof saves, data_root, "Documents\\Bioshock\\SaveGames", &parent, NULL, 0) <= 0)
+        return;
+    int recovered = void_bioshock_save_recover(saves);
+    void_log("[save] start-up check of %s: %d save(s) brought back", saves, recovered);
+}
+
 /* Startup runs before mount initialization; resolve against its explicit
  * profile so existing cache directories retain their actual spelling. */
 int void_files_cache_directory(const char *profile, const char *name, char *path, size_t cap)
@@ -1069,7 +1485,7 @@ static char *to_host_ex(const char *windows_path, int flags, int *parent_exists,
     }
     int ok = 1;
     int present = resolve_below(host, 2048, best->host, rest, &ok, NULL, cache_only);
-    if (present < 0) { free(host); return NULL; }
+    if (present < 0 || save_private_path(host)) { free(host); return NULL; }
     if (!present && !strcmp(best->host, game_root)) {
         static unsigned misses;
         if (__atomic_fetch_add(&misses, 1, __ATOMIC_RELAXED) < 128) void_log("[obb-miss] %s -> %s", norm, host);
@@ -1551,6 +1967,7 @@ uint32_t void_errno_to_win32(int e)
     switch (e) {
     case ENOENT: return ERROR_FILE_NOT_FOUND_;
     case ENOTDIR: return ERROR_PATH_NOT_FOUND_;
+    case EMFILE: case ENFILE: return 4u; /* ERROR_TOO_MANY_OPEN_FILES */
     case EACCES: case EPERM: case EROFS: return ERROR_ACCESS_DENIED_;
     case EEXIST: return ERROR_FILE_EXISTS_;
     case ENOMEM: return ERROR_NOT_ENOUGH_MEMORY_;
@@ -1571,8 +1988,10 @@ typedef struct {
     int std_stream;       /* 0 none, 1 stdin, 2 stdout, 3 stderr */
     int is_dir;
     char *host_path;
-    char *pending_save;  /* Guest .bsb writer's temporary file beside host_path. */
+    char *pending_save;  /* Guest .bsb/.bsh writer's temporary file beside host_path. */
     int save_error;
+    int save_kind;       /* 1 .bsb archive, 2 .bsh marker, 3 working file */
+    int save_exclusive;
     int delete_on_close;
     char line[512];       /* buffered guest console output */
     size_t line_len;
@@ -1699,37 +2118,54 @@ static int save_finish(void_object *object)
     int error = file->save_error;
     const char *damage = NULL;
     struct stat st;
+    const int bsb = file->save_kind == 1;
+    if (file->save_kind != 3) save_stall(bsb ? "written" : "header-written");
     if (!error && fstat(file->fd, &st)) error = errno;
-    if (!error) error = save_validate_fd(file->fd, &st, &damage);
+    if (!error && bsb) error = save_validate_fd(file->fd, &st, &damage);
     if (!error && damage) error = EBADMSG;
+    if (bsb) save_stall("validated");
     if (!error && (file_restore_kept_times(file) || fsync(file->fd))) error = errno;
     if (close(file->fd) && !error) error = errno;
     file->fd = -1;
+    if (bsb) save_stall("synced");
+    char parent[2048];
+    size_t length = (size_t)(strrchr(file->host_path, '/') - file->host_path);
+    snprintf(parent, sizeof parent, "%.*s", (int)length, file->host_path);
     if (!error) {
         pthread_mutex_lock(&save_path_lock);
-        if (rename(file->pending_save, file->host_path)) error = errno;
+        if (file->save_exclusive) {
+            struct stat existing;
+            if (!lstat(file->host_path, &existing)) error = EEXIST;
+            else if (errno != ENOENT) error = errno;
+        }
+        if (!error && bsb) error = save_keep_previous(file->host_path);
+        if (bsb) save_stall("backup");
+        if (!error && rename(file->pending_save, file->host_path)) error = errno;
+        if (!error) {
+            if (bsb) save_stall("published");
+            int sync_error = save_sync_directory(parent);
+            if (bsb && !sync_error && save_replaced[0] && strcasecmp(file->host_path, save_replaced)) {
+                int delete_error = save_soft_delete(save_replaced);
+                if (delete_error) void_log("[save] kept old slot %s visible: %s", save_replaced, strerror(delete_error));
+            }
+            if (bsb) save_replaced[0] = 0;
+        }
         pthread_mutex_unlock(&save_path_lock);
     }
     if (error) {
         void_log("[save] write failed for %s (%s); preserved %s", file->host_path,
                  damage ? damage : strerror(error), file->pending_save);
     } else {
-        char parent[2048];
-        size_t length = (size_t)(strrchr(file->host_path, '/') - file->host_path);
-        snprintf(parent, sizeof parent, "%.*s", (int)length, file->host_path);
-        int dir = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (dir >= 0) {
-            if (fsync(dir) && errno != EINVAL && errno != EOPNOTSUPP)
-                void_log("[save] directory sync failed for %s: %s", parent, strerror(errno));
-            close(dir);
-        }
-        void_log("[save] committed %s (%lld bytes)", file->host_path, (long long)st.st_size);
+        if (file->save_kind != 3)
+            void_log("[save] committed %s (%lld bytes)", file->host_path, (long long)st.st_size);
+        if (bsb) save_stall("renamed");
     }
     if (blocking) void_blocking_end();
     return error;
 }
 
-static uint32_t create_save_writer(const char *host, const char *parent, uint32_t access, uint32_t *error)
+static uint32_t create_save_writer(const char *host, const char *parent, uint32_t access,
+                                   int kind, unsigned disposition, uint32_t *error)
 {
     struct stat target_stat;
     int exists = !lstat(host, &target_stat);
@@ -1737,25 +2173,56 @@ static uint32_t create_save_writer(const char *host, const char *parent, uint32_
         *error = exists ? ERROR_ACCESS_DENIED_ : void_errno_to_win32(errno);
         return WIN_INVALID_HANDLE;
     }
+    if (exists && (!(target_stat.st_mode & 0222) || disposition == CREATE_NEW_)) {
+        *error = disposition == CREATE_NEW_ ? 80u : ERROR_ACCESS_DENIED_;
+        return WIN_INVALID_HANDLE;
+    }
+    if (!exists && (disposition == OPEN_EXISTING_ || disposition == TRUNCATE_EXISTING_)) {
+        *error = 2u;
+        return WIN_INVALID_HANDLE;
+    }
     char pending[2048];
     static const char suffix[] = ".pending";
-    int length = snprintf(pending, sizeof pending, "%s/.bioshock-save-XXXXXX%s", parent, suffix);
+    /* The name carries the slot's file name: a start after a kill knows what the pending file was for. */
+    const char *name = kind == 3 ? "working" : strrchr(host, '/') + 1;
+    int length = snprintf(pending, sizeof pending, "%s/.bioshock-save.%s.XXXXXX%s", parent, name, suffix);
     if (length < 0 || length >= (int)sizeof pending) { *error = 206u; return WIN_INVALID_HANDLE; }
     int fd = mkostemps(pending, sizeof suffix - 1, O_CLOEXEC);
     if (fd < 0) { *error = void_errno_to_win32(errno); return WIN_INVALID_HANDLE; }
+    int stage_error = 0;
+    if (exists && (disposition == OPEN_EXISTING_ || disposition == OPEN_ALWAYS_)) {
+        int in = open(host, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (in < 0) stage_error = errno;
+        else {
+            stage_error = save_copy_contents(in, fd);
+            close(in);
+            if (!stage_error && lseek(fd, 0, SEEK_SET) < 0) stage_error = errno;
+        }
+    }
+    if (stage_error) {
+        close(fd);
+        unlink(pending);
+        *error = void_errno_to_win32(stage_error);
+        return WIN_INVALID_HANDLE;
+    }
     uint32_t handle = file_handle(fd, host, 0);
     void_object *object = void_handle_get(handle, VOID_OBJ_FILE);
     file_t *file = object->data;
     file->granted_access = access;
     file->pending_save = strdup(pending);
-    if (!file->pending_save) {
+    file->save_kind = kind;
+    file->save_exclusive = disposition == CREATE_NEW_;
+    if (!file->pending_save || !file->host_path) {
         void_handle_close(handle);
+        unlink(pending);
         *error = ERROR_NOT_ENOUGH_MEMORY_;
         return WIN_INVALID_HANDLE;
     }
     object->finish = save_finish;
-    *error = exists ? ERROR_ALREADY_EXISTS_ : 0;
+    *error = exists && (disposition == CREATE_ALWAYS_ || disposition == OPEN_ALWAYS_) ? ERROR_ALREADY_EXISTS_ : 0;
     VLOG("[save] staged %s -> %s", host, pending);
+    save_fs_log("staged", host, pending + strlen(parent));
+    if (kind != 3) save_stall(kind == 2 ? "header-staged" : "staged");
     return handle;
 }
 
@@ -1958,6 +2425,9 @@ static uint32_t create_file(const char *path, uint32_t access, uint32_t disposit
     }
     int parent_ok = 0, leaf = -1;
     int plain_read = !write && disposition == OPEN_EXISTING_;
+    static const char thumbnail[] = "C:\\Games\\BioShock\\Builds\\Release\\BioshockSaveImage.PNG";
+    static const char thumbnail_zip[] = "Builds/Release/BioshockSaveImage.PNG";
+    if (plain_read && !strcasecmp(path, "BioshockSaveImage.PNG")) path = thumbnail;
     char normalized[1024] = "";
     char *host = to_host_ex(path, plain_read ? RESOLVE_OVERLAY : 0, &parent_ok, &leaf, normalized);
     int bulk = plain_read && bulk_file(normalized);
@@ -1986,7 +2456,14 @@ static uint32_t create_file(const char *path, uint32_t access, uint32_t disposit
     if (archived_kind == 1 && !write && !(oflags & O_TRUNC)) {
         VLOG("[void] CreateFile(%s) -> archive entry, %llu bytes", path, (unsigned long long)archived->size);
         *error = disposition == OPEN_ALWAYS_ ? ERROR_ALREADY_EXISTS_ : 0;
-        uint32_t h = file_handle(dup(zm_fd(game_zip)), host, 0);
+        int fd = fcntl(zm_fd(game_zip), F_DUPFD_CLOEXEC, 0);
+        if (fd < 0) {
+            *error = void_errno_to_win32(errno);
+            free(host);
+            return WIN_INVALID_HANDLE;
+        }
+        uint32_t h = file_handle(fd, host, 0);
+        free(host);
         file_t *f = file_get(h);
         f->granted_access = access;
         f->packed = 1;
@@ -2029,6 +2506,30 @@ static uint32_t create_file(const char *path, uint32_t access, uint32_t disposit
             }
         }
     }
+    if (plain_read && game_zip && leaf <= 0 && !strcasecmp(normalized, thumbnail)) {
+        const zm_entry *entry = zm_find(game_zip, thumbnail_zip);
+        if (entry && (entry->flags & ZM_SIDECAR) && entry->size && entry->size <= (1u << 20)) {
+            int fd = (int)syscall(__NR_memfd_create, "bioshock-thumbnail", 1u /* MFD_CLOEXEC */);
+            if (fd >= 0) {
+                size_t length = (size_t)entry->size;
+                if (!ftruncate(fd, (off_t)length)) {
+                    void *bytes = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                    if (bytes != MAP_FAILED) {
+                        int recovered = !void_zip_read_deflated(zm_fd(game_zip), thumbnail_zip, length, entry->crc, bytes);
+                        munmap(bytes, length);
+                        if (recovered) {
+                            uint32_t handle = file_handle(fd, NULL, 0);
+                            file_get(handle)->granted_access = access;
+                            free(host);
+                            void_log("[save] read missing thumbnail sidecar from the mounted ZIP");
+                            return handle;
+                        }
+                    }
+                }
+                close(fd);
+            }
+        }
+    }
     char delta_path[1024];
     obb_file patch;
     if (plain_read && leaf <= 0 && voice_delta_path(path, delta_path) && game_asset_source(delta_path, &patch)) {
@@ -2052,6 +2553,11 @@ static uint32_t create_file(const char *path, uint32_t access, uint32_t disposit
         return h;
     }
     if (!host) { *error = ERROR_PATH_NOT_FOUND_; return WIN_INVALID_HANDLE; }
+    if (save_tree_path(host)) {
+        char detail[96];
+        snprintf(detail, sizeof detail, "disposition=%u access=%08X", disposition, access);
+        save_fs_log("open", host, detail);
+    }
     if (write || (oflags & (O_CREAT | O_TRUNC))) archive_changed(host);
     /* A listed directory answers the loose-file probes without a lookup. */
     char parent[2048];
@@ -2065,12 +2571,22 @@ static uint32_t create_file(const char *path, uint32_t access, uint32_t disposit
         free(host);
         return WIN_INVALID_HANDLE;
     }
-    if (write && disposition == CREATE_ALWAYS_ && !(flags & FILE_FLAG_DELETE_ON_CLOSE_) &&
-        profile_save_path(host) && save_guard_enabled()) {
-        uint32_t handle = create_save_writer(host, parent, access, error);
+    int save_kind = save_guard_enabled() ? save_write_kind(host) : 0;
+    if (save_kind && (write || (oflags & (O_CREAT | O_TRUNC)))) {
+        if (flags & FILE_FLAG_DELETE_ON_CLOSE_) {
+            free(host);
+            *error = ERROR_ACCESS_DENIED_;
+            return WIN_INVALID_HANDLE;
+        }
+        uint32_t handle = create_save_writer(host, parent, access, save_kind, disposition, error);
         if (handle == WIN_INVALID_HANDLE) void_log("[save] could not stage %s (error %u)", host, *error);
         free(host);
         return handle;
+    }
+    if (save_kind == 1 && (flags & FILE_FLAG_DELETE_ON_CLOSE_)) {
+        free(host);
+        *error = ERROR_ACCESS_DENIED_;
+        return WIN_INVALID_HANDLE;
     }
     if ((oflags & O_CREAT) && !write) oflags = (oflags & ~O_ACCMODE) | O_RDWR;
     /* Open first: OPEN_ALWAYS/CREATE_ALWAYS still report an existing file. */
@@ -2594,7 +3110,15 @@ WINAPI_EXPORT(K32, GetFileInformationByHandle, 2)
 static uint32_t delete_file(const char *path)
 {
     char *host = to_host(path, NULL, NULL);
-    int ok = host && !unlink(host);
+    int ok;
+    if (host && save_tree_path(host)) save_fs_log("delete", host, "");
+    if (host && profile_save_path(host) && save_guard_enabled()) {
+        int error = save_delete_slot(host);
+        ok = !error;
+        errno = error;
+    } else {
+        ok = host && !unlink(host);
+    }
     if (!ok) void_set_last_error(host ? void_errno_to_win32(errno) : ERROR_PATH_NOT_FOUND_);
     if (host) listing_forget_parent(host, 0);
     free(host);
@@ -2608,6 +3132,7 @@ WINAPI_EXPORT(K32, DeleteFileW, 1) { char *p = void_wstr_utf8(ARG(0)); uint32_t 
 static uint32_t remove_directory(const char *path)
 {
     char *host = path ? to_host(path, NULL, NULL) : NULL;
+    if (host) save_fs_log("rmdir", host, "");
     int ok = host && !rmdir(host);
     if (!ok) void_set_last_error(host ? void_errno_to_win32(errno) : ERROR_PATH_NOT_FOUND_);
     if (host) listing_forget_parent(host, 1);
@@ -2650,10 +3175,13 @@ static uint32_t copy_file(const char *from, const char *to, int fail_if_exists)
 {
     int source_parent = 0, dest_parent = 0, in = -1, out = -1;
     uint32_t error = 0;
+    char draft[2048] = "";
+    int kind = 0;
     char *a = to_host(from, &source_parent, NULL);
     char *b = to_host(to, &dest_parent, NULL);
     struct stat source, dest;
     if (!a || !b) { error = ERROR_PATH_NOT_FOUND_; goto done; }
+    if (save_tree_path(a) || save_tree_path(b)) { save_fs_log("copy", a, ""); save_fs_log("copy-to", b, ""); }
     do { in = open(a, O_RDONLY | O_NONBLOCK | O_CLOEXEC); } while (in < 0 && errno == EINTR);
     if (in < 0) {
         error = errno == ENOENT && !source_parent ? ERROR_PATH_NOT_FOUND_ : void_errno_to_win32(errno);
@@ -2661,37 +3189,35 @@ static uint32_t copy_file(const char *from, const char *to, int fail_if_exists)
     }
     if (fstat(in, &source)) { error = void_errno_to_win32(errno); goto done; }
     if (!S_ISREG(source.st_mode)) { error = ERROR_ACCESS_DENIED_; goto done; }
-    /* O_EXCL makes fail-if-exists atomic. Without it, defer truncation until
-     * identity and read-only checks have accepted the opened destination. */
-    do { out = open(b, O_WRONLY | O_CREAT | O_CLOEXEC | (fail_if_exists ? O_EXCL : 0), 0664); }
-    while (out < 0 && errno == EINTR);
-    if (out < 0) {
-        error = errno == ENOENT && !dest_parent ? ERROR_PATH_NOT_FOUND_ : void_errno_to_win32(errno);
-        goto done;
-    }
-    if (fstat(out, &dest)) { error = void_errno_to_win32(errno); goto done; }
-    if (!S_ISREG(dest.st_mode) || !(dest.st_mode & 0222)) { error = ERROR_ACCESS_DENIED_; goto done; }
-    if (source.st_dev == dest.st_dev && source.st_ino == dest.st_ino) {
-        error = 32u;                   /* ERROR_SHARING_VIOLATION (also hard links) */
-        goto done;
-    }
-    int result;
-    do { result = ftruncate(out, 0); } while (result < 0 && errno == EINTR);
-    if (result) { error = void_errno_to_win32(errno); goto done; }
-    uint8_t buffer[16384];
-    for (;;) {
-        ssize_t got;
-        do { got = read(in, buffer, sizeof buffer); } while (got < 0 && errno == EINTR);
-        if (got < 0) { error = void_errno_to_win32(errno); goto done; }
-        if (!got) break;
-        ssize_t offset = 0;
-        while (offset < got) {
-            ssize_t put = write(out, buffer + offset, (size_t)(got - offset));
-            if (put < 0 && errno == EINTR) continue;
-            if (put <= 0) { error = put ? void_errno_to_win32(errno) : 29u; goto done; } /* ERROR_WRITE_FAULT */
-            offset += put;
+    kind = save_guard_enabled() ? save_write_kind(b) : 0;
+    if (kind) {
+        int length = snprintf(draft, sizeof draft, "%.*s/.bioshock-save.copy.XXXXXX.pending",
+                              (int)(strrchr(b, '/') - b), b);
+        if (length < 0 || length >= (int)sizeof draft) { draft[0] = 0; error = 206u; goto done; }
+        out = mkostemps(draft, 8, O_CLOEXEC);
+        if (out < 0) { error = void_errno_to_win32(errno); draft[0] = 0; goto done; }
+        if (fstat(out, &dest)) { error = void_errno_to_win32(errno); goto done; }
+    } else {
+        /* O_EXCL makes fail-if-exists atomic. Without it, defer truncation until
+         * identity and read-only checks have accepted the opened destination. */
+        do { out = open(b, O_WRONLY | O_CREAT | O_CLOEXEC | (fail_if_exists ? O_EXCL : 0), 0664); }
+        while (out < 0 && errno == EINTR);
+        if (out < 0) {
+            error = errno == ENOENT && !dest_parent ? ERROR_PATH_NOT_FOUND_ : void_errno_to_win32(errno);
+            goto done;
         }
+        if (fstat(out, &dest)) { error = void_errno_to_win32(errno); goto done; }
+        if (!S_ISREG(dest.st_mode) || !(dest.st_mode & 0222)) { error = ERROR_ACCESS_DENIED_; goto done; }
+        if (source.st_dev == dest.st_dev && source.st_ino == dest.st_ino) {
+            error = 32u;                   /* ERROR_SHARING_VIOLATION (also hard links) */
+            goto done;
+        }
+        int result;
+        do { result = ftruncate(out, 0); } while (result < 0 && errno == EINTR);
+        if (result) { error = void_errno_to_win32(errno); goto done; }
     }
+    int copy_error = save_copy_contents(in, out);
+    if (copy_error) { error = void_errno_to_win32(copy_error); goto done; }
     /* POSIX permissions represent the supported read-only attribute. Preserve
      * timestamps too; Windows security descriptors/alternate streams have no
      * representation in this host's file model. */
@@ -2700,9 +3226,36 @@ static uint32_t copy_file(const char *from, const char *to, int fail_if_exists)
     }
     struct timespec times[2] = { source.st_atim, source.st_mtim };
     if (futimens(out, times)) { error = void_errno_to_win32(errno); goto done; }
+    if (kind == 1) {
+        const char *damage = NULL;
+        if (fstat(out, &dest)) { error = void_errno_to_win32(errno); goto done; }
+        int validation = save_validate_fd(out, &dest, &damage);
+        if (validation || damage) { error = validation ? void_errno_to_win32(validation) : 13u; goto done; }
+    }
+    if (kind && fsync(out)) error = void_errno_to_win32(errno);
 done:
     /* Linux/Android close releases the descriptor even on EINTR: do not retry. */
     if (out >= 0 && close(out) && !error) error = void_errno_to_win32(errno);
+    if (draft[0] && !error) {
+        pthread_mutex_lock(&save_path_lock);
+        if (!lstat(b, &dest)) {
+            if (fail_if_exists) error = 80u;
+            else if (!S_ISREG(dest.st_mode) || !(dest.st_mode & 0222)) error = ERROR_ACCESS_DENIED_;
+            else if (source.st_dev == dest.st_dev && source.st_ino == dest.st_ino) error = 32u;
+        } else if (errno != ENOENT) error = void_errno_to_win32(errno);
+        if (!error && kind == 1) {
+            int keep_error = save_keep_previous(b);
+            if (keep_error) error = void_errno_to_win32(keep_error);
+        }
+        if (!error && rename(draft, b)) error = void_errno_to_win32(errno);
+        if (!error) {
+            *strrchr(draft, '/') = 0;
+            save_sync_directory(draft);
+            draft[0] = 0;
+        }
+        pthread_mutex_unlock(&save_path_lock);
+    }
+    if (draft[0]) unlink(draft);
     if (in >= 0) close(in);
     if (b) listing_forget_parent(b, 0);
     VLOG("[void] CopyFile(%s -> %s, fail_if_exists=%d): %s (%u)",
@@ -2752,6 +3305,7 @@ static uint32_t move_file(const char *from, const char *to)
     struct stat st;
     int ok = 0;
     if (a && b) {
+        if (save_tree_path(a) || save_tree_path(b)) { save_fs_log("move", a, ""); save_fs_log("move-to", b, ""); }
         if (!stat(b, &st)) void_set_last_error(ERROR_ALREADY_EXISTS_);
         else if (rename(a, b)) void_set_last_error(void_errno_to_win32(errno));
         else ok = 1;
@@ -2783,6 +3337,7 @@ static uint32_t create_directory(const char *path)
     char *host = path ? to_host(path, NULL, NULL) : NULL;
     uint32_t ok = 0;
     if (host) {
+        save_fs_log("mkdir", host, "");
         if (!mkdir(host, 0775)) ok = 1;
         else void_set_last_error(errno == EEXIST ? ERROR_ALREADY_EXISTS_ : void_errno_to_win32(errno));
         listing_forget_parent(host, 0);
@@ -3031,6 +3586,7 @@ static void find_gather(find_t *f, const char *dir, const char *pattern, int dot
 {
     char **names = NULL;
     int count = 0;
+    save_fs_log("list", dir, pattern);
     if (cacheable(dir)) {
         pthread_mutex_lock(&listing_lock);
         dir_listing *l = listing_get(dir, 1);
@@ -3068,6 +3624,7 @@ static void find_gather(find_t *f, const char *dir, const char *pattern, int dot
         for (int j = 0; j < f->count && !duplicate; ++j) duplicate = !strcasecmp(f->found[j].name, names[i]);
         char host[4096];
         snprintf(host, sizeof host, "%s/%s", dir, names[i]);
+        if (save_private_path(host)) { free(names[i]); continue; }
         struct stat st;
         /* "." and ".." are no listing entries: they report the directory itself. */
         if (!strcmp(names[i], ".") || !strcmp(names[i], "..")) {

@@ -1525,8 +1525,28 @@ recomp_func_t void_resolve_site(recomp_icache_t *site, uint32_t va);
 #ifdef RECOMP_CALL_DIAG
 void void_bioshock_audio_return(uint32_t caller, uint32_t value);
 #define RECOMP_DIAG_CALLER uint32_t _caller = g_cur_func;
-#define RECOMP_DIAG_RESTORE() (g_cur_func = _caller, (_caller == 0x109EAB20u || _caller == 0x10CE7D30u) ? void_bioshock_audio_return(_caller, g_eax) : (void)0)
+/* RECOMP_ENTER publishes the guest VA. Ordinary calls restore their saved
+ * caller. After an EH resume or a callee that can leave its identity in
+ * g_cur_func, the saved dynamic caller must be checked at subsequent calls.
+ * The flag is assigned after _setjmp returns nonzero, before the resume jump.
+ * RECOMP_EXACT_AUDIO_DIAG requests the dynamic check at every site. */
+#define RECOMP_AUDIO_CALLER_IS(c) ((c) == 0x109EAB20u || (c) == 0x10CE7D30u)
+#ifdef RECOMP_EXACT_AUDIO_DIAG
+#define RECOMP_AUDIO_CALLER_DECL(va)
+#define RECOMP_AUDIO_DYNAMIC() ((void)0)
+#define RECOMP_DIAG_RESTORE() (g_cur_func = _caller, RECOMP_AUDIO_CALLER_IS(_caller) ? void_bioshock_audio_return(_caller, g_eax) : (void)0)
 #else
+#define RECOMP_AUDIO_CALLER_DECL(va) \
+    int _recomp_audio __attribute__((unused)) = \
+        RECOMP_AUDIO_CALLER_IS((uint32_t)(va));
+#define RECOMP_AUDIO_DYNAMIC() (_recomp_audio = 1)
+#define RECOMP_DIAG_RESTORE() (g_cur_func = _caller, \
+    (_recomp_audio && RECOMP_AUDIO_CALLER_IS(_caller)) ? \
+        void_bioshock_audio_return(_caller, g_eax) : (void)0)
+#endif
+#else
+#define RECOMP_AUDIO_CALLER_DECL(va)
+#define RECOMP_AUDIO_DYNAMIC() ((void)0)
 #define RECOMP_DIAG_CALLER
 #define RECOMP_DIAG_RESTORE() ((void)0)
 #endif
@@ -1572,7 +1592,7 @@ void void_bioshock_audio_return(uint32_t caller, uint32_t value);
         to the saved return address; that is a return, not a missing target. */ \
         RECOMP_FLAGS_OUT(); RECOMP_REGS_OUT(); \
         recomp_func_t _fn = RECOMP_SITE_RESOLVE(_va); \
-        _fn(); RECOMP_REGS_IN(); \
+        _fn(); RECOMP_AUDIO_DYNAMIC(); RECOMP_REGS_IN(); \
     } \
 } while(0)
 
@@ -1619,7 +1639,7 @@ void recomp_protocol_violation(uint32_t site, uint32_t target, uint32_t regs);
     PUSH32(esp, RECOMP_RETADDR); \
     RECOMP_FLAGS_OUT(); \
     RECOMP_PUBLISH(0xFFu); \
-    func(); \
+    func(); RECOMP_AUDIO_DYNAMIC(); \
     RECOMP_CHECK_PRESERVED(rel, site, 0); \
     RECOMP_RELOAD(0xFFu); \
 } while (0)
@@ -1629,14 +1649,14 @@ void recomp_protocol_violation(uint32_t site, uint32_t target, uint32_t regs);
     PUSH32(esp, RECOMP_RETADDR); \
     RECOMP_FLAGS_OUT(); \
     RECOMP_PUBLISH(0xFFu); \
-    _fn(); \
+    _fn(); RECOMP_AUDIO_DYNAMIC(); \
     RECOMP_CHECK_PRESERVED(rel, site, _va); \
     RECOMP_RELOAD(0xFFu); \
 } while (0)
 #define RECOMP_TAIL_P(func, pub, fl) do { \
     RECOMP_FLAGS_OUT(); \
     RECOMP_PUBLISH(0xFFu); \
-    func(); \
+    func(); RECOMP_AUDIO_DYNAMIC(); \
 } while (0)
 #define RECOMP_ITAIL_P(target_va, pub, fl) do { \
     uint32_t _va = (uint32_t)(target_va); \
@@ -1644,7 +1664,7 @@ void recomp_protocol_violation(uint32_t site, uint32_t target, uint32_t regs);
         recomp_func_t _fn = RECOMP_SITE_RESOLVE(_va); \
         RECOMP_FLAGS_OUT(); \
         RECOMP_PUBLISH(0xFFu); \
-        _fn(); \
+        _fn(); RECOMP_AUDIO_DYNAMIC(); \
     } else { RECOMP_PUBLISH(0xFFu); } \
 } while (0)
 #define RECOMP_EXIT_P(m) RECOMP_PUBLISH(0xFFu)
@@ -1653,7 +1673,7 @@ void recomp_protocol_violation(uint32_t site, uint32_t target, uint32_t regs);
     PUSH32(esp, RECOMP_RETADDR); \
     if (fl) RECOMP_FLAGS_OUT(); \
     RECOMP_PUBLISH(pub); \
-    func(); \
+    func(); RECOMP_AUDIO_DYNAMIC(); \
     RECOMP_RELOAD(rel); \
 } while (0)
 #define RECOMP_ICALL_P(target_va, pub, rel, fl, site) do { \
@@ -1662,7 +1682,7 @@ void recomp_protocol_violation(uint32_t site, uint32_t target, uint32_t regs);
     PUSH32(esp, RECOMP_RETADDR); \
     if (fl) RECOMP_FLAGS_OUT(); \
     RECOMP_PUBLISH(pub); \
-    _fn(); \
+    _fn(); RECOMP_AUDIO_DYNAMIC(); \
     RECOMP_RELOAD(rel); \
 } while (0)
 /* A tail call publishes the callee's inputs and this body's exit set; the
@@ -1670,7 +1690,7 @@ void recomp_protocol_violation(uint32_t site, uint32_t target, uint32_t regs);
 #define RECOMP_TAIL_P(func, pub, fl) do { \
     if (fl) RECOMP_FLAGS_OUT(); \
     RECOMP_PUBLISH(pub); \
-    func(); \
+    func(); RECOMP_AUDIO_DYNAMIC(); \
 } while (0)
 #define RECOMP_ITAIL_P(target_va, pub, fl) do { \
     uint32_t _va = (uint32_t)(target_va); \
@@ -1678,7 +1698,7 @@ void recomp_protocol_violation(uint32_t site, uint32_t target, uint32_t regs);
         recomp_func_t _fn = RECOMP_SITE_RESOLVE(_va); \
         if (fl) RECOMP_FLAGS_OUT(); \
         RECOMP_PUBLISH(pub); \
-        _fn(); \
+        _fn(); RECOMP_AUDIO_DYNAMIC(); \
     } else { RECOMP_PUBLISH(pub); } \
 } while (0)
 #define RECOMP_EXIT_P(m) RECOMP_PUBLISH(m)
@@ -1707,11 +1727,15 @@ extern VOID_HIDDEN uint32_t g_cur_func;
 extern VOID_HIDDEN uint32_t g_enter_trace[RECOMP_ENTER_SIZE];
 extern VOID_HIDDEN uint32_t g_enter_idx;
 void void_bioshock_debug_entry(uint32_t va);
-#define RECOMP_ENTER(va) (g_cur_func = (va), \
+#define RECOMP_ENTER(va) \
+    RECOMP_AUDIO_CALLER_DECL(va) \
+    (void)(g_cur_func = (va), \
     ((va) == 0x10967870u || (va) == 0x10A12D40u || (va) == 0x10AD1490u || (va) == 0x10C372F0u || (va) == 0x10A73C70u || (va) == 0x10A655F0u || (va) == 0x10A65DA0u || (va) == 0x10AC6C50u || (va) == 0x10B10B50u || (va) == 0x10BF6330u || (va) == 0x10C12BD0u || (va) == 0x10BFF7C0u || (va) == 0x10BFF2F0u || (va) == 0x10C0DE60u || (va) == 0x10BFA7A0u || (va) == 0x10C0F2B0u || (va) == 0x10E868C3u || (va) == 0x10EA6529u ? void_bioshock_debug_entry(va) : (void)0), \
     g_enter_trace[g_enter_idx++ & (RECOMP_ENTER_SIZE - 1)] = (va), RECOMP_FLAGS_IN())
 #elif defined(RECOMP_CALL_DIAG)
-#define RECOMP_ENTER(va) (RECOMP_MEMCPY_ORIGIN(va), g_cur_func = (va), RECOMP_SAVE_TRACE(va), RECOMP_HOT_ENTER(va), RECOMP_FLAGS_IN())
+#define RECOMP_ENTER(va) \
+    RECOMP_AUDIO_CALLER_DECL(va) \
+    (void)(RECOMP_MEMCPY_ORIGIN(va), g_cur_func = (va), RECOMP_SAVE_TRACE(va), RECOMP_HOT_ENTER(va), RECOMP_FLAGS_IN())
 #else
 /* Without call-site identity there is no per-entry store. This configuration
  * cannot be used by host shims that dispatch on original callers. */
@@ -1738,7 +1762,8 @@ void recomp_eh_pop(recomp_ehframe_t* f);
     recomp_ehframe_t _ehf;                                                    \
     _ehf.entry_esp = g_esp;                                                   \
     recomp_eh_push(&_ehf);                                                    \
-    if (_setjmp(_ehf.jb)) { RECOMP_REGS_IN(); _flag_k = FK_NONE;              \
+    if (_setjmp(_ehf.jb)) { RECOMP_AUDIO_DYNAMIC();                         \
+                           RECOMP_REGS_IN(); _flag_k = FK_NONE;              \
                            _itail_tgt = _ehf.resume; goto _ljump; }
 #define RECOMP_EH_LEAVE() recomp_eh_pop(&_ehf)
 /* A backward branch in lifted code: a loop. Every RECOMP_YIELD_EVERY of them,

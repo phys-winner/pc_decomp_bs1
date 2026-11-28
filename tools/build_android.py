@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SDK = Path(os.environ.get("ANDROID_SDK_ROOT", Path.home() / "AppData/Local/Android/Sdk"))
@@ -65,7 +66,7 @@ def x87_sources(generated, lifted, folder):
 
 
 VK_SHADERS = ROOT / "build/render10/r10_vk_shaders.h"
-SHADER_TOOLS = SDK / "ndk/27.2.12479018/shader-tools/windows-x86_64"
+SHADER_TOOLS = Path(os.environ.get("ANDROID_NDK_HOME", SDK / "ndk/30.0.16248370")) / "shader-tools/windows-x86_64"
 
 
 FSR1_HEADER = ROOT / "reference/fsr1/ffx-fsr/ffx_fsr1.h"
@@ -207,6 +208,8 @@ def vulkan_port_shaders():
     digest.update(FSR1_HALF_PREAMBLE.encode())
     digest.update(EASU_FETCH.encode())
     digest.update(b"vulkan1.0 with optional vulkan1.1 FP16")
+    glslc = SHADER_TOOLS / "glslc.exe"
+    digest.update(bytes.fromhex(sha(glslc)))
     stamp = "/* inputs " + digest.hexdigest() + " */"
     if VK_SHADERS.is_file() and VK_SHADERS.read_text().startswith(stamp):
         return VK_SHADERS
@@ -223,7 +226,7 @@ def vulkan_port_shaders():
                                                                     (work / "fsr_easu_half.frag", "r10_fsr_easu_half_frag")]
     for path, symbol in jobs:
         target = "1.1" if symbol == "r10_fsr_easu_half_frag" else "1.0"
-        done = subprocess.run([str(SHADER_TOOLS / "glslc.exe"), "--target-env=vulkan" + target, "-O", "-mfmt=num",
+        done = subprocess.run([str(glslc), "--target-env=vulkan" + target, "-O", "-mfmt=num",
                                str(path), "-o", "-"], capture_output=True, text=True)
         if done.returncode:
             raise RuntimeError("glslc %s:\n%s" % (path.name, done.stderr[-4000:]))
@@ -288,7 +291,8 @@ def native_dependencies(prepare=False):
             pin(path, item["sha256"])
             licenses.append(path)
     if set(runtime) != {"libopenal.so", "libc++_shared.so", "libadrenotools.so", "libhook_impl.so", "libmain_hook.so",
-                        "libfile_redirect_hook.so", "libgsl_alloc_hook.so", "libut3_turnip.so", "libvulkan_panfrost.so"}:
+                        "libfile_redirect_hook.so", "libgsl_alloc_hook.so", "libut3_turnip.so",
+                        "libvulkan_panfrost.so", "libvulkan_panfrost_jm.so"}:
         raise ValueError("Native bundle lacks the audio runtime or a custom Vulkan driver: %s" % sorted(runtime))
     # Build-time translators of the shader library (the APK holds their output, not their code).
     for path in (ROOT / "reference/dxvk/LICENSE", ROOT / "reference/spirv-cross/LICENSE"):
@@ -300,6 +304,44 @@ def native_dependencies(prepare=False):
 
 
 EXCLUDED_MODULES = {"d3dx9_33.dll"}   # the Direct3D 10 path never runs D3DX9; its imports bind to host shims
+
+def link_shipping_library(command, out):
+    """Pack relocations while preserving the ordinary link's executable code."""
+    if __package__:
+        from .elf_identity import _Elf
+    else:
+        from elf_identity import _Elf
+
+    with tempfile.TemporaryDirectory(dir=out.parent) as temporary:
+        folder = Path(temporary)
+        plain = folder / "plain.so"
+        packed = folder / "packed.so"
+        subprocess.run([*command, "-o", str(plain)], cwd=ROOT, check=True)
+        original = _Elf(plain.read_bytes())
+        # APS2 shrinks .rela.dyn and removes one .dynamic tag. Keep the following
+        # sections at their old page offsets so LLD places Cortex-A53 erratum
+        # stubs at the same instructions and resolves GOT references identically.
+        followers = ((".rela.plt", ".rela.dyn"), (".got", ".dynamic"))
+        selected = plain
+        if all(name in original.sections for pair in followers for name in pair):
+            script = folder / "layout.ld"
+            script.write_text("".join(
+                f"SECTIONS {{ {name} (. + (({original.sections[name][3] % 16384} - .) & 0x3fff))"
+                f" : {{ *({name}) }} }} INSERT AFTER {previous};\n"
+                for name, previous in followers), encoding="ascii")
+            subprocess.run([*command, "-Wl,--pack-dyn-relocs=android", "-Xlinker", "-T",
+                            "-Xlinker", str(script), "-o", str(packed)], cwd=ROOT, check=True)
+            candidate = _Elf(packed.read_bytes())
+
+            def executable_sections(elf):
+                return {name: (h[3] % 16384, elf.content(name)) for name, h in elf.sections.items()
+                        if h[2] & 4}  # SHF_EXECINSTR
+
+            if (len(candidate.data) < len(original.data) and
+                    executable_sections(candidate) == executable_sections(original)):
+                selected = packed
+        selected.replace(out)
+        return selected == packed
 
 
 def filtered_generation(generated, out):
@@ -353,6 +395,29 @@ SEAMS = [
     # The shadow map is R32_FLOAT color. Vulkan and GLES cannot use the NVIDIA D3D10 depth comparison path.
     (0x10983F04, "if (CMP_NE(_flag_a, _flag_b)) goto L_10983F16; /* 0x10983F04: jne 0x10983f16 */",
      "goto L_10983F16; /* 0x10983F04: use the original shader's float-texture shadow comparison */"),
+    # BioshockSaveImage.PNG is the one thumbnail every save carries; the engine only reads it. When the file
+    # manager cannot open it, 1091E417 read through the null archive and the save (a level change, as reported on
+    # 0.3-dev (5), or a menu save) died with a guest null read. The save format allows a zero-byte thumbnail
+    # (bioshock_save.c): write one, log why once (core.c), and serialize the rest of the save.
+    (0x1091E417, "edx = MEM32(ebx); /* 0x1091E417: mov edx, dword ptr [ebx] */",
+     "if (!ebx) { extern void void_bioshock_thumbnail_missing(void); void_bioshock_thumbnail_missing(); "
+     "MEM32(edi + 0x14) = 0; goto L_1091E479; }\n"
+     "    edx = MEM32(ebx); /* 0x1091E417: mov edx, dword ptr [ebx] */"),
+    (0x1091E51D, "ecx = MEM32(ebx); /* 0x1091E51D: mov ecx, dword ptr [ebx] */",
+     "ecx = MEM32(ebx); /* 0x1091E51D: mov ecx, dword ptr [ebx] */\n"
+     "    if (!ecx) goto L_1091E548;"),
+    # The overwrite and quicksave paths delete their old slot before calling the writer.
+    # Defer those two deletions. DeleteSave is the separate, deliberate menu action.
+    *[(va, instruction,
+       "{ extern void void_bioshock_save_delete_intent(int); "
+       f"void_bioshock_save_delete_intent({intent}); {instruction.split(' /*')[0]} "
+       "void_bioshock_save_delete_intent(0); }\n    " + instruction[instruction.index("/*"):])
+      for va, intent in ((0x10C656AE, 1), (0x10AD1CA3, 1), (0x10C657F9, 2))
+      for instruction in (f"RECOMP_CALL(sub_10AC8510); /* 0x{va:08X}: call 0x10ac8510 */",)],
+    *[(va, instruction,
+       instruction + "\n    { extern void void_bioshock_save_overwrite_end(void); void_bioshock_save_overwrite_end(); }")
+      for va in (0x10C656DF, 0x10AD1CB4)
+      for instruction in (f"RECOMP_CALL(sub_10ACDD00); /* 0x{va:08X}: call 0x10acdd00 */",)],
     # The software shadow filter compares and interpolates individual texels itself.
     (0x109A120A, "MEM32(ebp + (-0x68)) = 0x94u; /* 0x109A120A: mov dword ptr [ebp - 0x68], 0x94 */",
      "MEM32(ebp + (-0x68)) = 0; /* 0x109A120A: D3D10_FILTER_MIN_MAG_MIP_POINT */"),
@@ -368,6 +433,17 @@ SEAMS = [
     (0x109B7B69, "RECOMP_CALL(sub_109A66D0); /* 0x109B7B69: call 0x109a66d0 */",
      "{ extern void void_bioshock_resolve_quad10(void); RECOMP_CALL(void_bioshock_resolve_quad10); } "
      "/* 0x109B7B69: call 0x109a66d0; scene scale before HUD (bioshock_render10.c) */"),
+    (0x1097F730, "ecx = MEM32(0x111BE304); /* 0x1097F730: mov ecx, dword ptr [0x111be304] */",
+     "{ extern void void_bioshock_native_viewport(uint32_t); void_bioshock_native_viewport(ebp); } "
+     "ecx = MEM32(0x111BE304); /* 0x1097F730: use native back-buffer size for the guest viewport */"),
+    (0x10DA117B, "MEM32(edi + 0x88) = ecx; /* 0x10DA117B: mov dword ptr [edi + 0x88], ecx */\n"
+     "    MEM32(edi + 0x8C) = eax; /* 0x10DA1181: mov dword ptr [edi + 0x8c], eax */",
+     "{ extern void void_bioshock_store_fullscreen_mode(uint32_t, uint32_t, uint32_t); "
+     "void_bioshock_store_fullscreen_mode(edi, ecx, eax); } "
+     "/* 0x10DA117B: save the selected fullscreen mode before SaveConfig */"),
+    (0x109B7B7C, "RECOMP_CALL(sub_109B9CE0); /* 0x109B7B7C: call 0x109b9ce0 */",
+     "{ extern void void_bioshock_post_effect_context10(void); RECOMP_CALL(void_bioshock_post_effect_context10); } "
+     "/* 0x109B7B7C: call 0x109b9ce0; post-tonemap effects use resolved extent */"),
     (0x10AFC8C9, "RECOMP_CALL(sub_10AF86B0); /* 0x10AFC8C9: call 0x10af86b0 */",
      "{ extern void void_bioshock_weapon_projection(uint32_t, uint32_t); "
      "void_bioshock_weapon_projection(ebx, esp); } "
@@ -452,6 +528,10 @@ SEAMS = [
      "{ extern int void_bioshock_script_clock(void); if (void_bioshock_script_clock()) RECOMP_ICALL(MEM32(0x10FCC28C)); "
      "else { RECOMP_FLAGS_OUT(); MEM32(MEM32(esp)) = 0; MEM32(MEM32(esp) + 4u) = 0; esp += 4; eax = 1; } } "
      "/* 0x10967A04: call dword ptr [0x10fcc28c] (QueryPerformanceCounter); GScriptCycles only, no clock */", 2),
+    (0x10C6F3B3, "MEM8(edi + 0x64) = (uint8_t)(1); /* 0x10C6F3B3: mov byte ptr [edi + 0x64], 1 */",
+     "{ extern void void_bioshock_target_bar_top(uint32_t, uint32_t); "
+     "void_bioshock_target_bar_top(edi, esp); } "
+     "MEM8(edi + 0x64) = (uint8_t)(1); /* 0x10C6F3B3: projected health bar before its Canvas tiles */"),
 ]
 
 
@@ -489,25 +569,55 @@ def generated_sources(folder):
     return sources, pinned
 
 
-def main():
+def link_objects(objects, lifted_objects, obj_root, stage, objcopy, jobs, *, keep_lifted_cfi):
+    if keep_lifted_cfi:
+        return objects
+
+    # Keep compiler-generated prologues and frame pointers intact. Only the lifted
+    # objects lose their FDEs. Host and renderer code still unwind in debuggerd.
+    def stage_object(obj):
+        if obj not in lifted_objects:
+            return obj
+        staged = stage / obj.relative_to(obj_root)
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run([str(objcopy), "--remove-section=.eh_frame", str(obj), str(staged)], check=True)
+        return staged
+
+    stage.mkdir()
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        return list(pool.map(stage_object, objects))
+
+
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--generated", type=Path, default=ROOT / "generated")
     parser.add_argument("--output", type=Path, default=ROOT / "build/android/bioshock-arm64")
     parser.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1))
     parser.add_argument("--shared", action="store_true", help="Build the APK's libbioshock.so")
     parser.add_argument("--diagnostics", action="store_true", help="Record guest function-entry rings for crash investigations")
+    cfi = parser.add_mutually_exclusive_group()
+    cfi.add_argument("--keep-lifted-cfi", action="store_true", default=True,
+                     help="Keep lifted DWARF unwind tables (default)")
+    cfi.add_argument("--drop-lifted-cfi", dest="keep_lifted_cfi", action="store_false",
+                     help="Omit lifted DWARF unwind tables unless --diagnostics is enabled")
     parser.add_argument("--x87-locals", action="store_true",
                         help="Keep the x87 stack of every body with a known depth in C locals (tools/x87_locals.py)")
     parser.add_argument("--x87-check", action="store_true",
                         help="With --x87-locals: report every rewritten body whose x87 window effect differs (RECOMP_PROTOCOL_CHECK)")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.jobs < 1:
         parser.error("--jobs must be positive")
     if LAUNCHER is None:
         parser.error("The launcher base is missing: set PORT_LAUNCHER or use the sibling launcher folder")
+    args.keep_lifted_cfi |= args.diagnostics
+    return args
+
+
+def main():
+    args = parse_args()
     launcher_headers = launcher_native_inputs()
     runtime, native_pinned, _ = native_dependencies(prepare=True)
-    ndk = Path(os.environ.get("ANDROID_NDK_HOME", SDK / "ndk/27.2.12479018"))
+    ndk = Path(os.environ.get("ANDROID_NDK_HOME", SDK / "ndk/30.0.16248370"))
     clang = ndk / "toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe"
     if not clang.is_file():
         parser.error(f"NDK compiler not found: {clang}")
@@ -591,6 +701,7 @@ def main():
             flags = flags + ["-I" + str(source.parent)] + (["-DRECOMP_PROTOCOL_CHECK"] if args.x87_check else [])
             source = x87_map[source]
         tasks.append((source, flags, generated_digest))
+    lifted_sources = {source for source, _, _ in tasks}
     ut3_only_host = {"touch_game.c", "touch_menu.c", "ui_hud.c", "ui_camera.c", "ui_list_scale.c", "loading.c"}
     host_flags = ["-I" + str(filtered), "-I" + str(LAUNCHER / "native")] + common + [
         "-std=gnu11", "-Wall", "-Wno-unused-function", "-Wno-unused-variable"]
@@ -622,7 +733,7 @@ def main():
         if stamp.exists() and obj.exists():
             cached = json.loads(stamp.read_text())
             if cached.get("input") == digest and cached.get("object") == sha(obj):
-                return obj, True
+                return obj, True, source in lifted_sources
         result = subprocess.run([str(clang), *flags, "-c", str(source), "-o", str(obj)],
                                 cwd=ROOT, text=True, capture_output=True)
         if result.returncode:
@@ -630,20 +741,23 @@ def main():
         if result.stderr:
             print(result.stderr.rstrip(), flush=True)
         stamp.write_text(json.dumps({"input": digest, "object": sha(obj)}))
-        return obj, False
+        return obj, False, source in lifted_sources
 
     objects, cached = [], 0
+    lifted_objects = set()
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         futures = [pool.submit(compile_one, task) for task in tasks]
         for index, future in enumerate(as_completed(futures), 1):
             try:
-                obj, reused = future.result()
+                obj, reused, is_lifted = future.result()
             except BaseException:
                 for pending in futures:
                     pending.cancel()
                 assert all(pending.running() or pending.done() for pending in futures), "compile failure left queued tasks"
                 raise
             objects.append(obj)
+            if is_lifted:
+                lifted_objects.add(obj)
             cached += reused
             if index % 25 == 0 or index == len(tasks):
                 print(f"compiled {index}/{len(tasks)} ({cached} cached)", flush=True)
@@ -651,19 +765,34 @@ def main():
         raise ValueError("Generated module report, dispatch or PE image changed during compilation")
     if launcher_headers != launcher_native_inputs():
         raise ValueError("Launcher headers changed during native compilation")
+    objects.sort()
     response = out.parent / "link.rsp"
-    response.write_text("\n".join('"' + p.as_posix() + '"' for p in sorted(objects)))
+    response.write_text("\n".join('"' + p.as_posix() + '"' for p in objects))
     # A GNU build ID lets simpleperf/perfetto and llvm-symbolizer match a profile or a crash log to the
     # exact unstripped copy (wiki note 13, PF5c); the stripped shipping copy keeps the same note.
-    subprocess.run([str(clang), common[0], "-Wl,-z,max-page-size=16384", "-Wl,--build-id=sha1",
-                    *(["-shared", "-Wl,-z,defs"] if args.shared else []),
-                    "@" + str(response), "-o", str(out), "-lm", "-ldl", "-llog", "-landroid",
-                    "-lEGL", "-lGLESv3", "-laaudio", "-lz"], cwd=ROOT, check=True)
+    packed = False
+    with tempfile.TemporaryDirectory(prefix="link-", dir=out.parent) as temporary:
+        link_dir = Path(temporary)
+        # Keep the object order identical with and without CFI.
+        inputs = link_objects(objects, lifted_objects, out.parent / "obj", link_dir / "lifted",
+                              clang.with_name("llvm-objcopy.exe"), args.jobs,
+                              keep_lifted_cfi=args.keep_lifted_cfi)
+        if not args.keep_lifted_cfi:
+            response = link_dir / "link.rsp"
+            response.write_text("\n".join('"' + p.as_posix() + '"' for p in inputs))
+        link = [str(clang), common[0], "-Wl,-z,max-page-size=16384", "-Wl,--build-id=sha1",
+                *(["-shared", "-Wl,-z,defs"] if args.shared else []), "@" + str(response),
+                "-lm", "-ldl", "-llog", "-landroid", "-lEGL", "-lGLESv3", "-laaudio", "-lz"]
+        if args.shared:
+            packed = link_shipping_library(link, out)
+        else:
+            subprocess.run([*link, "-o", str(out)], cwd=ROOT, check=True)
     receipt = {"output": str(out), "sha256": sha(out), "compiler": compiler,
                "target": common[0].split("=", 1)[1], "cflags": common, "generated_cflags": generated_flags,
                "excluded_modules": sorted(EXCLUDED_MODULES), "dispatch_entries": dispatch_count,
                "renderer": "OpenGL ES 3.2 and Vulkan 1.1 or 1.0 with VK_KHR_maintenance1 (android/render10)",
-               "sources": len(tasks), "cached": cached,
+               "sources": len(tasks), "cached": cached, "packed_dynamic_relocations": packed,
+               "keep_lifted_cfi": args.keep_lifted_cfi,
                "generated": str(generated), "shared": args.shared,
                "native_dependencies": {path.relative_to(ROOT).as_posix(): digest for path, digest in native_pinned.items()},
                "launcher_native_headers": launcher_headers,

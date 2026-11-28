@@ -332,6 +332,13 @@ static void snd_onoff(void)
     if (s) {
         int on = ARG(1) != 0;
         if (on != atomic_load(&s->on)) {
+            /* The callback owns out while a stream is live. Join it before
+             * discarding queued PCM, otherwise its final store can undo the
+             * discard and leave in - out outside the ring's capacity. Ready
+             * reopens the stream in the next foreground turn. */
+            void_blocking_begin();
+            stream_close(s);
+            void_blocking_end();
             atomic_store(&s->on, on);
             atomic_store(&s->out, atomic_load(&s->in));
             atomic_store(&s->started, 0);

@@ -10,6 +10,7 @@ final class InventoryBar {
     private final float[] scroll = new float[2];
     private float[] tab;
     private float left, right, size;
+    private boolean opensBelow;
     private long animationStart;
     private float animationFrom;
     private int captured, pressId = -1, pressed = EMPTY, pressRow;
@@ -29,7 +30,8 @@ final class InventoryBar {
 
     boolean update(int[] snapshot) {
         if (snapshot == null || snapshot.length < HEADER || snapshot[0] < 0 || snapshot[1] < 0 ||
-            snapshot[0] > 32 || snapshot[1] > 32 || snapshot.length != HEADER + 2 * (snapshot[0] + snapshot[1]))
+            snapshot[0] > 32 || snapshot[1] > 32 || snapshot[4] < 0 || snapshot[4] > 1 ||
+            snapshot.length != HEADER + 2 * (snapshot[0] + snapshot[1]))
             snapshot = new int[0];
         if (Arrays.equals(items, snapshot)) return false;
         items = snapshot;
@@ -38,29 +40,43 @@ final class InventoryBar {
         return true;
     }
 
-    void layout(float[] tab, float left, float right, float size) {
+    void layout(float[] tab, float left, float right, float size, boolean opensBelow) {
         this.tab = tab;
         this.left = left;
         this.right = right;
         this.size = size;
+        this.opensBelow = opensBelow;
         clampScroll(0);
         clampScroll(1);
     }
 
     int count(int row) { return items.length == 0 ? 0 : items[row]; }
     int currentImage(int row) { return items.length == 0 ? 0 : items[2 + row]; }
+    boolean hasSnapshot() { return items.length != 0; }
+    int currentClass(int row) { return hasSnapshot() ? items[5 + row] : 0; }
     int activeRow() { return items.length == 0 ? 0 : items[4]; }
     private int word(int row, int index) { return HEADER + 2 * (row == 0 ? index : count(0) + index); }
     int image(int row, int index) { return items[word(row, index)]; }
-    boolean current(int row, int index) { return items[word(row, index) + 1] == items[5 + row]; }
+    boolean current(int row, int index) { return items[word(row, index) + 1] == currentClass(row); }
+    int indexOfClass(int row, int itemClass) {
+        for (int index = 0; index < count(row); ++index)
+            if (items[word(row, index) + 1] == itemClass) return index;
+        return -1;
+    }
     float[] tab() { return tab; }
     float cellSize() { return size; }
     float rowWidth(int row) { return Math.min(right - left, count(row) * size); }
-    float rowLeft(int row) { return (left + right - rowWidth(row)) / 2; }
+    float rowLeft(int row) {
+        float width = rowWidth(row);
+        return Math.max(left, Math.min(right - width, (tab[0] + tab[2] - width) / 2));
+    }
+    boolean opensBelow() { return opensBelow; }
+    void open(long now) { setOpen(true, now); }
     float cellLeft(int row, int index) { return rowLeft(row) + index * size - scroll[row]; }
     private int rows() { return (count(0) > 0 ? 1 : 0) + (count(1) > 0 ? 1 : 0); }
     float rowTop(int row, long now) {
-        return tab[1] - size * (rows() * progress(now) - (row == 1 && count(0) > 0 ? 1 : 0));
+        float offset = size * (rows() * progress(now) - (row == 1 && count(0) > 0 ? 1 : 0));
+        return opensBelow ? tab[3] + offset - size : tab[1] - offset;
     }
 
     private void clampScroll(int row) {
@@ -87,7 +103,7 @@ final class InventoryBar {
     boolean owns(int id) { return (captured & (1 << id)) != 0; }
 
     private int hitRow(float x, float y, long now) {
-        if (!open || y >= tab[1]) return EMPTY;
+        if (!open || (opensBelow ? y < tab[3] : y >= tab[1])) return EMPTY;
         for (int row = 0; row < 2; ++row) {
             float top = rowTop(row, now), l = rowLeft(row);
             if (count(row) > 0 && x >= l && x < l + rowWidth(row) && y >= top && y < top + size) return row;

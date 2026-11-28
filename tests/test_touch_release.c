@@ -40,6 +40,9 @@ int void_touch_steer(float out[3],uint32_t *flags)
     if (!steer_ready) return 0;
     memcpy(out,steer_values,sizeof steer_values);*flags=steer_bits;return 1;
 }
+static int radial_closes, radial_drives, radial_last_commit=-1, radial_last_mode=-1;
+void void_bioshock_radial_close(int commit) { ++radial_closes; radial_last_commit=commit; }
+void void_bioshock_radial_drive(int mode) { ++radial_drives; radial_last_mode=mode; }
 static int16_t axis_at(const uint8_t *pad,unsigned offset) { int16_t v;memcpy(&v,pad+offset,2);return v; }
 uint32_t void_tick_ms(void) { return (uint32_t)ticks; }
 uint64_t void_monotonic_ns(void) { return ++ticks*1000000; }
@@ -100,18 +103,35 @@ int main(void)
     assert(count(KEYUP,ESCAPE)==2);
     void_input_touch_reset();void_input_pump();assert(count(KEYUP,ESCAPE)==2);
 
-    /* HintButtonAlias and LaunchPCWeaponSelection use original PC bindings. */
+    /* HintButtonAlias is H; the held selector uses the original contextual radial shoulder. */
     assert(touch_submit(0,0,0,0,TAUNT_BIT,context()) && touch_submit(0,0,0,0,0,context()));
     void_input_pump();assert(count(KEYDOWN,'H')==1 && count(KEYUP,'H')==1);
     assert(touch_submit(0,0,0,0,TOUCH_PICKER,context()) && void_input_touch_pad(0,pad));
-    assert(void_input_key_state(0xA0)<0 && void_input_key_state(0x10)<0);
-    memcpy(&buttons,pad+4,2);assert(!buttons);
-    uint32_t packet;memcpy(&packet,pad,4);
-    assert(touch_submit(0,0,0,0,0,context()) && void_input_touch_pad(0,pad));
-    uint32_t next;memcpy(&next,pad,4);assert(next==packet);
     assert(void_input_key_state(0xA0)>=0 && void_input_key_state(0x10)>=0);
+    memcpy(&buttons,pad+4,2);assert(buttons==0x0200);
+    uint32_t packet;memcpy(&packet,pad,4);
+    /* The shoulder stays down until the pump closes the movie and unpauses. */
+    assert(touch_submit(0,0,0,0,0,context()) && void_input_touch_pad(0,pad));
+    uint32_t next;memcpy(&next,pad,4);assert(next>packet);
+    memcpy(&buttons,pad+4,2);assert(buttons==0x0200);
+    int closes=radial_closes;void_input_pump();assert(void_input_touch_pad(0,pad));
+    assert(radial_closes==closes+1 && radial_last_commit==0);
     for (unsigned i=4;i<16;++i) assert(!pad[i]);
-    assert(touch_submit(0,0,0,0,TOUCH_PICKER,context()));
+    assert(void_input_key_state(0xA0)>=0 && void_input_key_state(0x10)>=0);
+    void_input_pump();assert(radial_closes==closes+1); /* a second pump does not close again */
+    __atomic_store_n(&touch_vehicle_flags,1u<<28,__ATOMIC_RELEASE);
+    assert(touch_submit(0,0,0,0,TOUCH_PICKER,context()) && void_input_touch_pad(0,pad));
+    memcpy(&buttons,pad+4,2);assert(buttons==0x0100);
+    assert(touch_stick(1,0,context()) && void_input_touch_pad(0,pad));
+    assert(axis_at(pad,8)==32767 && axis_at(pad,12)==32767 && axis_at(pad,10)==0);
+    /* A finger aim for the other wheel is applied by the pump, then a cancel unpauses without committing. */
+    void_input_radial_aim(0,1);void_input_pump();
+    assert(radial_drives>=1 && radial_last_mode==0 && void_input_touch_pad(0,pad));
+    memcpy(&buttons,pad+4,2);assert(buttons==0x0200);
+    closes=radial_closes;void_input_touch_reset();assert(void_input_touch_pad(0,pad));
+    memcpy(&buttons,pad+4,2);assert(buttons==0x0200);
+    void_input_pump();assert(radial_closes==closes+1 && radial_last_commit==0);
+    assert(void_input_touch_pad(0,pad));for (unsigned i=4;i<16;++i) assert(!pad[i]);
     scene(2);memset(pad,0xA5,sizeof pad);assert(!void_input_touch_pad(0,pad));
     assert(void_input_key_state(0xA0)>=0 && void_input_key_state(0x10)>=0);
     scene(1);assert(void_input_touch_pad(0,pad));for (unsigned i=4;i<16;++i) assert(!pad[i]);
@@ -148,6 +168,6 @@ int main(void)
     puts("PASS console look steering pad: view steering, deflection throttle, reverse region and flip, plain throttle, resting stick, packet change, publisher loss");
     puts("PASS weapon swipe mailbox: invalid phase/slot, preview coalescing, switch kept over later preview, busy retry, reset cancel once, UI rejection, details without reset");
     puts("PASS touch release ledger: pause Escape keeps its single DOWN/UP across scene and Java cancels; held DOWN released once; undelivered DOWN silent; physical Escape owned by Back; original HintButtonAlias binding");
-    puts("PASS BioShock weapon-selection Shift: original PC key held/released without a fake XInput shoulder; scene changes neutralize input");
+    puts("PASS BioShock native radial: contextual LB/RB, both selection axes, no Shift, release packets, scene changes neutralize input");
     return 0;
 }

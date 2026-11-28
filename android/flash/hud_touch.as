@@ -119,3 +119,153 @@ function PortAmmoCounts()
       if(Menu != undefined && Menu.count != undefined) Menu.count._visible = _root.PortTouchPromptMode != 4;
    }
 }
+
+// A touch release can coincide with ResetWeaponMenu after the selected item changes.
+// Finish from the native radial's chosen class even if that reset cleared its active flag.
+function PortTouchRadialEnd(Row)
+{
+   // Legacy touch completion must use the category already latched by Drive.
+   if(_root.PortAutoSwapSaved == true) _root.PortTouchRadialClose("1");
+}
+
+// Stop icon frames before they reach the frame that ForcePauses the game.
+function PortRadialStopIcons()
+{
+   if(_root.HandsIcons == undefined) return;
+   var WeaponBar = _root.HandsIcons.weaponScrollBar;
+   var AbilityBar = _root.HandsIcons.abilityScrollBar;
+   var Index = 0;
+   if(WeaponBar != undefined)
+   {
+      var Count = WeaponBar.slotsFilled;
+      if(!(Count >= 0)) Count = 0;
+      while(Index < Count)
+      {
+         var Icon = WeaponBar["wpnMenu" + Index];
+         if(Icon != undefined) Icon.gotoAndStop(1);
+         Index++;
+      }
+   }
+   Index = 0;
+   if(AbilityBar != undefined)
+   {
+      var AbilityCount = AbilityBar.slotsFilled;
+      if(!(AbilityCount >= 0)) AbilityCount = 0;
+      while(Index < AbilityCount)
+      {
+         var AbilityIcon = AbilityBar["abilityMenu" + Index];
+         if(AbilityIcon != undefined) AbilityIcon.gotoAndStop(1);
+         Index++;
+      }
+   }
+}
+function PortTouchRadialSilence()
+{
+   _root.RBWasReleased = true;
+   _root.LBWasReleased = true;
+   _root.weaponSelectedByRadial = false;
+   _root.abilitySelectedByRadial = false;
+   _root.weaponSelectedByDirection = false;
+   _root.abilitySelectedByDirection = false;
+   _root.weaponScrollActive = false;
+   _root.abilityScrollActive = false;
+   _root.weaponScrollCycling = false;
+   _root.abilityScrollCycling = false;
+   _root.SwitchingHands = false;
+   if(_root.HandsIcons != undefined)
+   {
+      _root.HandsIcons._visible = false;
+      _root.HandsIcons._alpha = 0;
+   }
+   _root.PortRadialStopIcons();
+   fscommand("RunConsoleCommand","Command=UnKillLook");
+   fscommand("RunConsoleCommand","Command=ForceUnPause");
+}
+// Mode "1" is the plasmid wheel. A touch gesture owns one category until close.
+function PortTouchRadialDrive(Mode)
+{
+   if(_root.PortAutoSwapSaved != true)
+   {
+      _root.PortAutoSwapWas = _root.AutoSwap;
+      _root.PortAutoSwapSaved = true;
+      _root.PortTouchRadialMode = Number(Mode) == 1 ? "1" : "0";
+   }
+   // Retail AutoSwap opens the opposite category and SwitchHandModes. Touch
+   // chooses only within the equipped category; physical input is restored on close.
+   _root.AutoSwap = false;
+   var Want = _root.PortTouchRadialMode;
+   if(_root.PortRadialAttempt != Want)
+   {
+      if(_root.weaponScrollActive || _root.abilityScrollActive) _root.PortTouchRadialSilence();
+      var Opened = false;
+      var Filled = 0;
+      var Known = false;
+      if(Want == "1")
+      {
+         _root.OpenAbilityMenu();
+         Opened = _root.abilityScrollActive;
+         if(_root.HandsIcons != undefined && _root.HandsIcons.abilityScrollBar != undefined)
+         {
+            Filled = _root.HandsIcons.abilityScrollBar.slotsFilled;
+            Known = true;
+         }
+      }
+      else
+      {
+         _root.OpenWeaponMenu();
+         Opened = _root.weaponScrollActive;
+         if(_root.HandsIcons != undefined && _root.HandsIcons.weaponScrollBar != undefined)
+         {
+            Filled = _root.HandsIcons.weaponScrollBar.slotsFilled;
+            Known = true;
+         }
+      }
+      if(Opened || (Known && (Filled == 0 || Filled == 1))) _root.PortRadialAttempt = Want;
+   }
+   _root.weaponScrollCycling = false;
+   _root.abilityScrollCycling = false;
+   _root.PortRadialSkipOpen();
+}
+// The icon's frame 7 starts the wheel and pauses. Frames 2-6 are only the open tween.
+function PortRadialSkipOpen()
+{
+   if(_root.HandsIcons == undefined) return;
+   var Bar = undefined;
+   var Prefix = "";
+   if(_root.weaponScrollActive && _root.HandsIcons.weaponScrollBar != undefined)
+   {
+      Bar = _root.HandsIcons.weaponScrollBar;
+      Prefix = "wpnMenu";
+   }
+   else if(_root.abilityScrollActive && _root.HandsIcons.abilityScrollBar != undefined)
+   {
+      Bar = _root.HandsIcons.abilityScrollBar;
+      Prefix = "abilityMenu";
+   }
+   if(Bar == undefined) return;
+   var Count = Bar.slotsFilled;
+   if(!(Count >= 0)) return;
+   var Index = 0;
+   while(Index < Count)
+   {
+      var Icon = Bar[Prefix + Index];
+      if(Icon != undefined && Icon._currentframe >= 2 && Icon._currentframe < 7) Icon.gotoAndPlay(7);
+      Index++;
+   }
+}
+// Commit "1" equips the highlighted slot. A second call does not equip or cycle.
+function PortTouchRadialClose(Commit)
+{
+   if(Commit == "1")
+   {
+      if(_root.PortTouchRadialMode == "0" && _root.weaponScrollActive && _root.weaponSelectedByRadial && _root.weaponSelected != "Empty")
+         _root.SelectedWeapon(_root.weaponSelected);
+      else if(_root.PortTouchRadialMode == "1" && _root.abilityScrollActive && _root.abilitySelectedByRadial && _root.abilitySelected != "Empty")
+         _root.SelectedAbility(_root.abilitySelected);
+   }
+   _root.PortTouchRadialSilence();
+   if(_root.PortAutoSwapSaved == true) _root.AutoSwap = _root.PortAutoSwapWas;
+   _root.PortAutoSwapSaved = false;
+   _root.PortTouchRadialMode = "";
+   _root.PortRadialAttempt = "";
+}

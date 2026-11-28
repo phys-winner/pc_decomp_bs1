@@ -38,6 +38,7 @@ import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
+import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -57,7 +58,7 @@ final class GameControls extends View implements SensorEventListener {
     private static final int PIE_CONTROL=-100;
     private static final int ACCENT=0xFFFFAE42;
     /** Tap reloads, flick cycles, hold opens BioShock's original weapon/plasmid picker. */
-    private static final long PICK_HOLD_MS=300, SCORES_TAP_MS=300, HINT_MS=5500, RESET_CONFIRM_MS=3000;
+    private static final long SCORES_TAP_MS=300, HINT_MS=5500, RESET_CONFIRM_MS=3000;
     private static final int HINT_LOOK=1, HINT_WEAPON=128, HINT_MORE=4, HINT_ACTIONS=256, HINT_VITALS=1024, HINT_AMMO=2048;
     /** The original health/EVE gauge is a control: tap uses a first aid kit, hold opens More. */
     private static final long VITALS_HOLD_MS=320;
@@ -65,7 +66,7 @@ final class GameControls extends View implements SensorEventListener {
     private static final int VEHICLE_DEPLOY=1, VEHICLE_DEPLOYED=2, VEHICLE_SEAT_JUMP=4, VEHICLE_LOOK_STEER=8;
     /** Script weapon bar word: slot bits 0-9, the selected slot in 10-13, shown in 14, HUD minimap in 15. */
     private static final int BAR_SHOWN=1<<14,HUD_MAP=1<<15;
-    private static final int PICKER_ACTIVE=1<<21;
+    private static final int PICKER_ACTIVE=1<<21, HANDS_SWITCHING=1<<22;
     /** BioShock hands (bioshock_touch.c): held item, weapon owned, plasmid owned, Wrench held, valid. */
     private static final int HANDS_HOLDING=1<<16,HANDS_WEAPON=1<<17,HANDS_PLASMID=1<<18,HANDS_MELEE=1<<19,
         HANDS_VALID=1<<20,HANDS_MASK=31<<16;
@@ -83,6 +84,7 @@ final class GameControls extends View implements SensorEventListener {
     private int bottomGestureInset,stickVisibility=PortPreferences.STICK_TOUCHING;
     private boolean staticStick,showWeaponBar=true;
     private float[] classicStick;
+    private int inventoryOpacity=100;
     private final float[] controlX=new float[TouchLayout.COUNT],controlY=new float[TouchLayout.COUNT],
         controlR=new float[TouchLayout.COUNT],customX=new float[TouchLayout.COUNT],customY=new float[TouchLayout.COUNT];
     private final boolean[] shown=new boolean[TouchLayout.COUNT];
@@ -218,7 +220,7 @@ final class GameControls extends View implements SensorEventListener {
         @Override public void run() {
             syncContext();applyPendingSettings();
             if(!inventoryBarVisible())inventoryBar.hide();
-            else if(inventoryBar.open)refreshInventory();
+            if(inventoryBar.open)refreshInventory();
             postDelayed(this,100);
         }
     };
@@ -229,8 +231,10 @@ final class GameControls extends View implements SensorEventListener {
             if(uiInput.polling())postOnAnimation(this);
         }
     };
+    private boolean reloadRadial,reloadDoubleTap;
+    private final ReloadGesture reload=new ReloadGesture();
     private final Runnable weaponHold=new Runnable() {
-        @Override public void run() { if(weaponId>=0&&!weaponPicker)startPicker(); }
+        @Override public void run() { if(weaponId>=0&&!weaponPicker&&reload.wantsHold())startPicker(); }
     };
     private final Runnable hintCheck=new Runnable() {
         @Override public void run() { offerHint(); }
@@ -313,6 +317,8 @@ final class GameControls extends View implements SensorEventListener {
             uiScale=TouchLayout.clampUiScale(p.getFloat("uiScale",TouchLayout.defaultUiScale(getResources().getConfiguration().smallestScreenWidthDp)));
             leftHanded=p.getBoolean("touchLeftHanded",false);
             showMore=p.getBoolean("touchMore",false);
+            reloadRadial=p.getBoolean("reloadRadial",false);
+            reloadDoubleTap=p.getBoolean("reloadDoubleTap",false);
             vitalsControl=p.getBoolean("touchVitals",true);
             boolean enabledPref=p.getBoolean("touchEnabled",true);
             int stored=p.getInt("touchScheme",enabledPref?1:0);
@@ -364,6 +370,8 @@ final class GameControls extends View implements SensorEventListener {
     }
     private void releaseInput() {
         removeCallbacks(uiPoll);removeCallbacks(weaponHold);removeCallbacks(vitalsHold);removeCallbacks(ammoHold);removeCallbacks(centerHold);vitalsId=ammoId=centerId=-1;centerHeld=false;
+        // Every exit (cancel, focus, menu, scene, lifecycle) closes the radial without equipping.
+        if((reload.exit()&ReloadGesture.CLOSED)!=0)GameActivity.nativeRadialAim(-1,0);
         if(weaponPicker&&(weaponSlots&PICKER_ACTIVE)!=0)GameActivity.nativeTouchWeapon(7,15,cursorContext);
         if(uiInput!=null)uiInput.cancel();
         if(input!=null) input.cancel();
@@ -460,6 +468,21 @@ final class GameControls extends View implements SensorEventListener {
     }
     void requestLayoutEditor() { layoutPending=true;syncContext(); }
     boolean canOfferInputPrompt() { return !editing&&!pieOpen&&!imeRequested&&menuId<0&&!input.hasContacts()&&(cursorContext&3)!=1; }
+    boolean usesAndroidPointer() { return editing||imeRequested; }
+    @Override public void onPointerCaptureChange(boolean captured) {
+        super.onPointerCaptureChange(captured);
+        activity().pointerCaptureChanged(captured);
+    }
+    @Override public boolean dispatchKeyEventPreIme(KeyEvent event) {
+        if (PhysicalMouse.isMouseNavigation(event)) return true;
+        // A hardware IME may consume printable keys before the Activity ever sees them.
+        // Leave composition to the IME when the player actually requested text entry.
+        if (!imeRequested && !editing && KeyboardBindings.alphabeticDevice(event)) {
+            if (activity().extraKeyboardBinding(event)) return true;
+            if (event.isPrintingKey() && activity().dispatchKeyEvent(event)) return true;
+        }
+        return super.dispatchKeyEventPreIme(event);
+    }
     boolean handleBack() {
         if(imeRequested) { hideKeyboard();return true; }
         if(editing) { finishEditing(false);return true; }
@@ -469,6 +492,7 @@ final class GameControls extends View implements SensorEventListener {
     private void loadCustomLayout(PortPreferences p) {
         Arrays.fill(customX,Float.NaN);Arrays.fill(customY,Float.NaN);
         Arrays.fill(customSize,0);Arrays.fill(customDisplay,-1);
+        inventoryOpacity=p==null?100:Math.max(20,Math.min(100,p.getInt(TouchLayout.INVENTORY_OPACITY,100)));
         if(p==null)return;
         for(int i=0;i<TouchLayout.COUNT;++i) {
             String name=TouchLayout.NAMES[i];
@@ -491,6 +515,7 @@ final class GameControls extends View implements SensorEventListener {
                 p.put("touchSize"+TouchLayout.NAMES[i],customSize[i]>0?Integer.toString(customSize[i]):"");
                 p.put("touchDisplay"+TouchLayout.NAMES[i],customDisplay[i]>=0?Integer.toString(customDisplay[i]):"");
             }
+            p.put(TouchLayout.INVENTORY_OPACITY,inventoryOpacity==100?"":Integer.toString(inventoryOpacity));
             activity().savePortSettings(null);
         } else loadCustomLayout(p);
         applyPendingSettings();
@@ -616,6 +641,8 @@ final class GameControls extends View implements SensorEventListener {
         case TouchLayout.HARVEST:return TouchInput.TAUNT;
         case TouchLayout.REROLL:return TouchInput.RELOAD;
         case TouchLayout.HACK:return TouchInput.HACK;
+        case TouchLayout.PREVIOUS:return TouchInput.PREVIOUS;
+        case TouchLayout.NEXT:return TouchInput.NEXT;
         default:return 0;
         }
     }
@@ -640,11 +667,13 @@ final class GameControls extends View implements SensorEventListener {
         boolean holding=(hands&HANDS_HOLDING)!=0,plasmid=(hands&HANDS_PLASMID)!=0;
         if(control==TouchLayout.FIRE||control==TouchLayout.FIRE2)return holding;
         if(control==TouchLayout.ALT)return (hands&HANDS_WEAPON)!=0&&plasmid;
+        if(control==TouchLayout.PREVIOUS||control==TouchLayout.NEXT)return holding;
         if(control==TouchLayout.WEAPON)return holding&&(plasmid||(hands&HANDS_MELEE)==0);
         return true;
     }
     private int displayMode(int control) {
         if(customDisplay[control]>=0)return customDisplay[control];
+        if(control==TouchLayout.PREVIOUS||control==TouchLayout.NEXT)return 0;
         if(control==TouchLayout.FIRE2||(control==TouchLayout.MORE&&!showMore)||(control==TouchLayout.USE&&!showUse))return 0;
         return TouchLayout.ON_SCREEN|(TouchLayout.defaultRadial(control)?TouchLayout.IN_RADIAL:0);
     }
@@ -663,6 +692,7 @@ final class GameControls extends View implements SensorEventListener {
     }
     private int icon(int control) {
         switch(control) {
+        case TouchLayout.INVENTORY:return TouchIcons.SWITCH;
         case TouchLayout.FIRE:case TouchLayout.FIRE2:return TouchIcons.FIRE;
         case TouchLayout.ALT:return TouchIcons.SWITCH;
         case TouchLayout.JUMP:return TouchIcons.JUMP;
@@ -673,6 +703,8 @@ final class GameControls extends View implements SensorEventListener {
         case TouchLayout.HACK:return TouchIcons.HACK;
         case TouchLayout.REROLL:return TouchIcons.RESET;
         case TouchLayout.WEAPON:return TouchIcons.RESET;
+        case TouchLayout.PREVIOUS:return TouchIcons.PREVIOUS;
+        case TouchLayout.NEXT:return TouchIcons.NEXT;
         case TouchLayout.BOARD:return TouchIcons.BOARD;
         case TouchLayout.MORE:return TouchIcons.MORE;
         case TouchLayout.PAUSE:return TouchIcons.PAUSE;
@@ -684,6 +716,7 @@ final class GameControls extends View implements SensorEventListener {
     }
     private String label(int control) {
         switch(control) {
+        case TouchLayout.INVENTORY:return text("Weapon switch bar","Панель выбора оружия");
         case TouchLayout.FIRE:return text("Fire","Огонь");
         case TouchLayout.FIRE2:return text("Fire 2","Огонь 2");
         case TouchLayout.ALT:return text("Weapon / plasmid","Оружие / плазмид");
@@ -696,6 +729,8 @@ final class GameControls extends View implements SensorEventListener {
         case TouchLayout.HACK:return text("Hack","Взлом");
         case TouchLayout.REROLL:return text("Search again","Обыскать ещё");
         case TouchLayout.WEAPON:return text("Reload / EVE / select","Зарядить / EVE / выбор");
+        case TouchLayout.PREVIOUS:return text("Previous weapon / plasmid","Предыдущее оружие / плазмид");
+        case TouchLayout.NEXT:return text("Next weapon / plasmid","Следующее оружие / плазмид");
         case TouchLayout.BOARD:return text("Ammo up (Q)","Патроны вверх (Q)");
         case TouchLayout.MORE:return text("More","Ещё");
         case TouchLayout.PAUSE:return text("Pause","Пауза");
@@ -707,8 +742,11 @@ final class GameControls extends View implements SensorEventListener {
     }
     private String accessibilityLabel(int control) {
         switch(control) {
-        case TouchLayout.WEAPON:return text("Tap to reload, swipe to cycle, hold to select a weapon or plasmid",
-            "Касание — перезарядка, смахивание — смена, удержание — выбор оружия или плазмида");
+        case TouchLayout.WEAPON:return reloadRadial?text("Tap to reload, hold and drag to choose from the equipped weapon or plasmid category",
+            "Касание — перезарядка, удерживайте и ведите для выбора в текущей категории оружия или плазмидов"):
+            reloadDoubleTap?text("Tap to reload, swipe to cycle, double-tap to switch weapon and plasmid",
+                "Касание — перезарядка, смахивание — смена, двойное касание — оружие или плазмид"):
+            text("Tap to reload, swipe to cycle","Касание — перезарядка, смахивание — смена");
         case TouchLayout.SCORES:return text("Quick save (F8)","Быстрое сохранение (F8)");
         case TouchLayout.MORE:return text("More actions","Ещё действия");
         default:return label(control);
@@ -716,25 +754,44 @@ final class GameControls extends View implements SensorEventListener {
     }
 
     private float buttonSize(int control) {
+        if(control==TouchLayout.INVENTORY)return TouchLayout.inventorySize(dp,scale,customSize[control],width(),
+            getHeight()-Math.max(safe.bottom,bottomGestureInset)-safe.top);
         if(customSize[control]==0)return TouchLayout.size(control,dp,layoutScale);
         return Math.min(customSize[control]*dp,Math.max(TouchLayout.MIN_DP*dp,Math.min(width(),height())-8*dp));
     }
     private void prepareClassicLayout() {
         if(!layoutDirty)return;
         buildLayout();
-        if(iosScheme()||!playing||editing) {
+        shown[TouchLayout.INVENTORY]=false;
+        if(!editing&&(iosScheme()||!playing)) {
             classicStick=null;
-            inventoryBar.layout(null,0,0,0);
+            inventoryBar.layout(null,0,0,0,false);
             return;
         }
         float left=safe.left,top=safe.top,right=getWidth()-safe.right;
         float gestureBottom=getHeight()-Math.max(safe.bottom,bottomGestureInset);
-        classicStick=TouchLayout.movementStick(left,top,right,gestureBottom,60*scale*dp,dp,leftHanded,occupied,reserved);
+        classicStick=editing?null:TouchLayout.movementStick(left,top,right,gestureBottom,60*scale*dp,dp,leftHanded,occupied,reserved);
         if(classicStick!=null&&(staticStick||stickVisibility==PortPreferences.STICK_ALWAYS))
             occupied.add(classicStick);
-        float size=48*scale*dp;
-        float[] tab=TouchLayout.inventoryTab(left,top,right,gestureBottom,size,dp,occupied,reserved);
-        inventoryBar.layout(tab,left+8*dp,right-8*dp,size);
+        int control=TouchLayout.INVENTORY;
+        float size=buttonSize(control);
+        float[] tab;
+        if(!Float.isNaN(customX[control])) {
+            tab=TouchLayout.place(left+customX[control]*width(),top+customY[control]*height(),
+                size,left,top,right,gestureBottom,4*dp,0,null,null);
+        } else {
+            tab=TouchLayout.inventoryTab(left,top,right,gestureBottom,size,dp,occupied,reserved);
+            if(tab==null&&(editing||customSize[control]>0))
+                tab=TouchLayout.place((left+right)*.5f,gestureBottom-size*.5f-8*dp,
+                    size,left,top,right,gestureBottom,4*dp,0,null,null);
+        }
+        inventoryBar.layout(tab,left+8*dp,right-8*dp,size,tab!=null&&tab[1]-top<2*size);
+        if(editing&&tab!=null) {
+            shown[control]=true;
+            controlX[control]=(tab[0]+tab[2])*.5f;
+            controlY[control]=(tab[1]+tab[3])*.5f;
+            controlR[control]=size*.5f;
+        }
     }
     private void buildLayout() {
         layoutDirty=false;occupied.clear();reserved.clear();
@@ -806,6 +863,11 @@ final class GameControls extends View implements SensorEventListener {
         int best=-1;float bestDistance=Float.POSITIVE_INFINITY;
         for(int c=0;c<TouchLayout.COUNT;++c) {
             if(!shown[c])continue;
+            if(c==TouchLayout.INVENTORY) {
+                float[] tab=inventoryBar.tab();
+                if(x>=tab[0]&&x<=tab[2]&&y>=tab[1]&&y<=tab[3])return c;
+                continue;
+            }
             // A small slop helps fingertips; the nearest centre wins between neighbours.
             float distance=(float)Math.hypot(x-controlX[c],y-controlY[c]);
             if(distance<=controlR[c]+4*dp&&distance-controlR[c]<bestDistance){best=c;bestDistance=distance-controlR[c];}
@@ -851,9 +913,10 @@ final class GameControls extends View implements SensorEventListener {
             paint.setStyle(Paint.Style.FILL);
         }
         drawVitals(canvas);
-        for(int c=0;c<TouchLayout.COUNT;++c)if(shown[c])drawControl(canvas,c);
+        for(int c=0;c<TouchLayout.COUNT;++c)if(c!=TouchLayout.INVENTORY&&shown[c])drawControl(canvas,c);
         if(editing) {
-            for(int c=0;c<TouchLayout.COUNT;++c)if(shown[c])drawEditorCaption(canvas,c);
+            for(int c=0;c<TouchLayout.COUNT;++c)if(c!=TouchLayout.INVENTORY&&shown[c])drawEditorCaption(canvas,c);
+            if(shown[TouchLayout.INVENTORY])drawEditorInventory(canvas);
             drawTools(canvas);
         }
         if(pieOpen)drawPie(canvas);
@@ -881,29 +944,48 @@ final class GameControls extends View implements SensorEventListener {
         paint.setStyle(Paint.Style.FILL);
         paint.setAlpha(255);
     }
-    private boolean inventoryBarVisible() {
-        return touchScheme==1&&touchEnabled&&showWeaponBar&&playing&&!editing&&!pieOpen&&!weaponPicker&&
+    private boolean inventoryBarAvailable() {
+        return touchScheme==1&&touchEnabled&&playing&&!editing&&!weaponPicker&&
             authoritative&&(cursorContext&3)==2&&(weaponSlots&PICKER_ACTIVE)==0&&
             (vehicleFlags&(CONTEXT_CINEMATIC|CONTEXT_MOVEMENT_ONLY))==0&&inventoryBar.tab()!=null;
     }
+    private boolean inventoryOnScreen() {
+        return (inventoryDisplayMode()&TouchLayout.ON_SCREEN)!=0;
+    }
+    private int inventoryDisplayMode() {
+        int mode=customDisplay[TouchLayout.INVENTORY];
+        return mode>=0?mode:showWeaponBar?TouchLayout.ON_SCREEN:0;
+    }
+    private boolean inventoryBarVisible() {
+        return inventoryBarAvailable()&&!pieOpen&&(inventoryOnScreen()||inventoryBar.open);
+    }
     private void refreshInventory() {
-        if(inventoryBar.update(GameActivity.nativeTouchInventory(cursorContext)))invalidate();
+        if(inventoryBar.update(GameActivity.nativeTouchInventory(cursorContext))&&inventoryBar.open)invalidate();
     }
     private void drawInventoryBar(Canvas canvas) {
         float[] tab=inventoryBar.tab();
         long now=SystemClock.uptimeMillis();
         float progress=inventoryBar.progress(now);
+        int layer=inventoryOpacity<100?canvas.saveLayerAlpha(safe.left,safe.top,getWidth()-safe.right,
+            getHeight()-safe.bottom,Math.round(255*inventoryOpacity/100f)):-1;
         paint.setStyle(Paint.Style.FILL);
         if(progress>0) {
             int save=canvas.save();
-            canvas.clipRect(safe.left,safe.top,getWidth()-safe.right,tab[1]);
+            canvas.clipRect(safe.left,inventoryBar.opensBelow()?tab[3]:safe.top,getWidth()-safe.right,
+                inventoryBar.opensBelow()?getHeight()-Math.max(safe.bottom,bottomGestureInset):tab[1]);
             for(int row=0;row<2;++row)drawInventoryRow(canvas,row,now);
             canvas.restoreToCount(save);
         }
+        if(inventoryOnScreen())drawInventoryTab(canvas,tab);
+        if(layer>=0)canvas.restoreToCount(layer);
+        if(inventoryBar.animating(now))postInvalidateOnAnimation();
+    }
+    private void drawInventoryTab(Canvas canvas,float[] tab) {
+        paint.setStyle(Paint.Style.FILL);
         paint.setColor(0xE9181B20);
         canvas.drawRoundRect(tab[0],tab[1],tab[2],tab[3],8*dp,8*dp,paint);
         float size=tab[2]-tab[0],x=(tab[0]+tab[2])*.5f,y=tab[1]+size*.22f;
-        float rise=inventoryBar.open?-3*dp:3*dp;
+        float rise=inventoryBar.open==inventoryBar.opensBelow()?3*dp:-3*dp;
         paint.setColor(0xFFE7D5AB);
         paint.setStrokeWidth(2*dp);
         canvas.drawLine(x-6*dp,y+rise,x,y-rise,paint);
@@ -912,7 +994,22 @@ final class GameControls extends View implements SensorEventListener {
         if(weapon==0&&inventoryBar.open)weapon=inventoryBar.currentImage(0);
         drawIosSprite(canvas,IOS_WEAPON_SPRITES[weapon],tab[0]+size*.2f,tab[1]+size*.36f,
             tab[2]-size*.2f,tab[3]-size*.04f);
-        if(inventoryBar.animating(now))postInvalidateOnAnimation();
+    }
+    private void drawEditorInventory(Canvas canvas) {
+        float[] tab=inventoryBar.tab();
+        int alpha=Math.round(255*inventoryOpacity/(inventoryOnScreen()?100f:200f));
+        int layer=canvas.saveLayerAlpha(tab[0],tab[1],tab[2],tab[3],alpha);
+        drawInventoryTab(canvas,tab);
+        canvas.restoreToCount(layer);
+        if(editControl==TouchLayout.INVENTORY) {
+            paint.setColor(ACCENT);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(2*dp);
+            canvas.drawRoundRect(tab[0],tab[1],tab[2],tab[3],8*dp,8*dp,paint);
+            paint.setStyle(Paint.Style.FILL);
+        }
+        drawEditorLabel(canvas,label(TouchLayout.INVENTORY),controlX[TouchLayout.INVENTORY],
+            tab[1]-10*dp,11*dp,132*dp,0xFFFFFFFF);
     }
     private void drawInventoryRow(Canvas canvas,int row,long now) {
         int count=inventoryBar.count(row);
@@ -948,7 +1045,7 @@ final class GameControls extends View implements SensorEventListener {
     }
     private void drawControl(Canvas canvas,int c) {
         float x=controlX[c],y=controlY[c],r=controlR[c];
-        if(!editing&&c>=TouchLayout.RESCUE)drawText(canvas,label(c),x,y+r+10*dp,11*dp,110*dp,0xFFFFFFFF);
+        if(!editing&&c>=TouchLayout.RESCUE&&c<=TouchLayout.HACK)drawText(canvas,label(c),x,y+r+10*dp,11*dp,110*dp,0xFFFFFFFF);
         boolean active=pressed(c);
         float level=active||editing?Math.max(.82f,opacity):opacity;
         if(editing&&!active&&(displayMode(c)&TouchLayout.ON_SCREEN)==0)level*=.5f;
@@ -1274,6 +1371,7 @@ final class GameControls extends View implements SensorEventListener {
         int hit=IosTouchLayout.hit(pad,iosRects,iosAllow(pad),x,y,8*dp);
         if(hit>=0){
             IosTouchLayout.Spec spec=IosTouchLayout.spec(pad,hit);
+            if(spec.action==IosTouchLayout.RELOAD&&(reloadRadial||reloadDoubleTap)){weaponDown(id,x,y,time);return;}
             if(spec.action==IosTouchLayout.NEXT){
                 if(iosNextId>=0)return;
                 int slot=iosFree();
@@ -1321,6 +1419,7 @@ final class GameControls extends View implements SensorEventListener {
         input.move(id,x,y,time);
     }
     private void iosUp(int id,float x,float y,long time) {
+        if(id==weaponId){weaponUp(x,y,time);return;}
         if(id==swallowed||id==vitalsId||id==ammoId||id==pieId){pointerUp(id,x,y,time);return;}
         int slot=iosSlot(id);
         if(slot>=0){
@@ -1604,19 +1703,31 @@ final class GameControls extends View implements SensorEventListener {
     private void weaponDown(int id,float x,float y,long time) {
         if(weaponId>=0||!input.down(id,x,y,0,TouchInput.PASSIVE,time))return;
         weaponId=id;weaponPicker=false;weaponSwipe=0;weaponSwiped=false;pickerRow=-1;pickerStep=0;weaponX=weaponLastX=x;weaponY=weaponLastY=y;
-        postDelayed(weaponHold,PICK_HOLD_MS);
+        reload.radial=reloadRadial;reload.doubleTap=reloadDoubleTap;
+        reload.down(x,y,time);
+        // Short hold. The HUD radial's own icon frames no longer gate the selection.
+        if(reload.wantsHold())postDelayed(weaponHold,Math.max(0,time+ReloadGesture.HOLD_MS-SystemClock.uptimeMillis()));
         haptic(HapticFeedbackConstants.VIRTUAL_KEY);
     }
     private void startPicker() {
-        // BioShock opens its original PC weapon/plasmid selection with Shift.
-        if(!input.hold(weaponId,TouchInput.PICKER)) { cancelWeapon();return; }
+        boolean plasmid=(vehicleFlags&IOS_ACTIVE_PLASMID)!=0;
+        if((reload.holdMatured(plasmid,dp)&ReloadGesture.OPENED)==0){cancelWeapon();return;}
+        // The shoulder is chosen before the press, so the first edge opens the aimed wheel.
+        GameActivity.nativeRadialAim(reload.mode(),0);
+        if(!input.hold(weaponId,TouchInput.PICKER)){cancelWeapon();return;}
+        pickerRow=reload.mode();
         weaponPicker=true;haptic(HapticFeedbackConstants.LONG_PRESS);
-        weaponStick(weaponLastX,weaponLastY);invalidate();
+        input.stick(reload.stickX(),reload.stickY());invalidate();
     }
     private void weaponMove(float x,float y) {
         weaponLastX=x;weaponLastY=y;
-        if(weaponPicker) { weaponStick(x,y);return; }
-        // Once a finger swipes, even a slow swipe must not turn into a long press.
+        reload.move(x,y,dp,(vehicleFlags&IOS_ACTIVE_PLASMID)!=0);
+        if(reload.open()) {
+            input.stick(reload.stickX(),reload.stickY());
+            weaponPicker=true;return;
+        }
+        // The wheel uses the finger as its stick. A swipe must not cycle or cancel the hold.
+        if(reloadRadial)return;
         float dx=x-weaponX,dy=y-weaponY;
         if(Math.hypot(dx,dy)>ViewConfiguration.get(getContext()).getScaledTouchSlop())removeCallbacks(weaponHold);
         if(Math.abs(dx)>=Math.abs(dy)*1.4f) {
@@ -1633,26 +1744,28 @@ final class GameControls extends View implements SensorEventListener {
         }
     }
     private void weaponStick(float x,float y) {
-        if((weaponSlots&PICKER_ACTIVE)==0)return;
-        float dy=y-weaponY;
-        int row=dy<-24*dp?0:dy>24*dp?1:-1;
-        int step=Math.max(-15,Math.min(15,Math.round((x-weaponX)/(48*dp))));
-        if(row==pickerRow&&step==pickerStep)return;
-        pickerRow=row;pickerStep=step;
-        if(row>=0&&GameActivity.nativeTouchWeapon(row==0?4:5,step+15,cursorContext))weaponTick();
+        // Painkiller's 116 dp radius and 32% dead zone; the native game owns the sectors.
+        float radius=116*dp,dx=(x-weaponX)/radius,dy=(weaponY-y)/radius;
+        if(Math.hypot(dx,dy)<.32f)dx=dy=0;
+        input.stick(dx,dy);
     }
     private void weaponUp(float x,float y,long time) {
         removeCallbacks(weaponHold);
+        float slop=ViewConfiguration.get(getContext()).getScaledTouchSlop();
+        int flags=reload.up(x,y,time,slop,dp,(vehicleFlags&IOS_ACTIVE_PLASMID)!=0);
         int id=weaponId;weaponId=-1;
-        if(weaponPicker) {
-            weaponStick(x,y);
-            if((weaponSlots&PICKER_ACTIVE)!=0)GameActivity.nativeTouchWeapon(pickerRow>=0?6:7,15,cursorContext);
-            weaponPicker=false;input.stick(0,0);input.up(id,x,y,time);return;
+        if((flags&ReloadGesture.CLOSED)!=0) {
+            GameActivity.nativeRadialAim(reload.mode(),(flags&ReloadGesture.COMMIT)!=0?1:0);
+            input.stick(0,0);weaponPicker=false;input.up(id,x,y,time);return;
         }
-        weaponMove(x,y);
+        weaponPicker=false;
+        if(!reloadRadial)weaponMove(x,y);
         input.up(id,x,y,time);
-        float dx=x-weaponX,dy=y-weaponY;
-        if(!weaponSwiped&&Math.hypot(dx,dy)<=ViewConfiguration.get(getContext()).getScaledTouchSlop()*1.5f)input.pulse(TouchInput.RELOAD);
+        if((flags&ReloadGesture.TOGGLE)!=0){input.pulse(TouchInput.ALT);return;}
+        if((flags&ReloadGesture.RELOAD)!=0){
+            if(iosScheme()&&(vehicleFlags&IOS_ACTIVE_PLASMID)!=0)GameActivity.nativeTouchWeapon(10,0,cursorContext);
+            else input.pulse(TouchInput.RELOAD);
+        }
     }
     /** Begin a swipe on the original bar at the selected weapon; false when the bar is not shown. */
     private boolean scrubStart(int id,float x,boolean fromButton) {
@@ -1698,7 +1811,7 @@ final class GameControls extends View implements SensorEventListener {
     }
     private void cancelWeapon() {
         removeCallbacks(weaponHold);
-        if(weaponPicker&&(weaponSlots&PICKER_ACTIVE)!=0)GameActivity.nativeTouchWeapon(7,15,cursorContext);
+        if((reload.exit()&ReloadGesture.CLOSED)!=0)GameActivity.nativeRadialAim(-1,0);
         if(weaponId>=0){input.stick(0,0);input.up(weaponId,weaponX,weaponY);}
         weaponId=-1;weaponPicker=false;invalidate();
     }
@@ -1730,7 +1843,7 @@ final class GameControls extends View implements SensorEventListener {
     private int[] pieItems(int kind) {
         if(kind==PIE_ABILITIES) return new int[]{TouchInput.WEAPON1,TouchInput.WEAPON1<<1,TouchInput.WEAPON1<<2,
             TouchInput.WEAPON1<<3,TouchInput.WEAPON1<<4,TouchInput.WEAPON1<<5,TouchInput.AMMO_UP,TouchInput.AMMO_DOWN,MORE_MAIN};
-        if(kind==PIE_TOOLS)return new int[]{TouchInput.SCORES,TouchInput.MAP,TouchInput.LOG,
+        if(kind==PIE_TOOLS)return new int[]{TouchInput.SCORES,TouchInput.MAP,
             TouchInput.WALK,SETTINGS,MORE_MAIN};
         int[] items=new int[TouchLayout.COUNT+4];
         int count=0;
@@ -1742,15 +1855,19 @@ final class GameControls extends View implements SensorEventListener {
         items[count++]=SEATS;
         items[count++]=TOOLS;
         if(inRadial(TouchLayout.AIM))items[count++]=TouchInput.BEST;
+        // Retail Default/User.ini: T=PlayOldestUnreadLog; keep it on the health-gauge wheel.
+        items[count++]=TouchInput.LOG;
         for(int control:TouchLayout.ORDER) {
             if(!TouchLayout.defaultRadial(control)&&availableInRadial(control))items[count++]=PIE_CONTROL-control;
         }
+        if(availableInRadial(TouchLayout.INVENTORY))items[count++]=PIE_CONTROL-TouchLayout.INVENTORY;
         return Arrays.copyOf(items,count);
     }
     private boolean inRadial(int control) {
         return (displayMode(control)&TouchLayout.IN_RADIAL)!=0;
     }
     private boolean availableInRadial(int control) {
+        if(control==TouchLayout.INVENTORY)return (inventoryDisplayMode()&TouchLayout.IN_RADIAL)!=0&&inventoryBarAvailable();
         return inRadial(control)&&control!=TouchLayout.MORE&&editable(control)&&gameplayAllows(control)&&handsAllow(control);
     }
     private int pieIcon(int item) {
@@ -1779,6 +1896,7 @@ final class GameControls extends View implements SensorEventListener {
         if(item<=PIE_CONTROL) {
             int control=PIE_CONTROL-item;
             if(control==TouchLayout.WEAPON)return full?text("Reload / EVE","Зарядить / EVE"):text("Reload","Зарядить");
+            if(control==TouchLayout.INVENTORY&&!full)return text("Weapons","Оружие");
             if(control==TouchLayout.ALT&&!full)return text("Switch","Смена");
             return label(control);
         }
@@ -1789,16 +1907,16 @@ final class GameControls extends View implements SensorEventListener {
         case TouchInput.MAP:return full?text("Quick load (F9)","Быстрая загрузка (F9)"):text("Load","Загр.");
         case TouchInput.HELP:return full?text("Context help (M)","Помощь (M)"):text("Help","Помощь");
         case TouchInput.BEST:return full?text("Zoom cycle (Z)","Режим прицела (Z)"):text("Zoom","Прицел");
-        case TouchInput.LOG:return full?text("Play unread audio log (T)","Прослушать аудиодневник (T)"):text("Log","Журнал");
+        case TouchInput.LOG:return full?text("Play unread audio log (T)","Прослушать аудиодневник (T)"):text("Audio","Аудио");
         case TouchInput.HEAL:return full?text("First aid kit (F)","Аптечка (F)"):text("Heal","Лечить");
         case TouchInput.HACK:return full?text("Hack (V)","Взлом (V)"):text("Hack","Взлом");
         case TouchInput.RESCUE:return full?text("Rescue Little Sister (L)","Спасти Сестричку (L)"):text("Rescue","Спасти");
-        case TouchInput.TAUNT:return full?text("Hint / harvest Little Sister (H)","Подсказка / собрать ADAM (H)"):text("Tip/ADAM","Сов/ADAM");
+        case TouchInput.TAUNT:return full?text("Hint / harvest Little Sister (H)","Подсказка / собрать ADAM (H)"):"ADAM";
         case TouchInput.WALK:return full?text("Toggle walking (Ctrl)","Переключить ходьбу (Ctrl)"):text("Walk","Шаг");
         case TouchInput.AMMO_UP:return full?text("Previous ammo type (Q)","Предыдущие патроны (Q)"):text("Ammo+","Патр.+");
         case TouchInput.AMMO_DOWN:return full?text("Next ammo type (B)","Следующие патроны (B)"):text("Ammo-","Патр.-");
         case SEATS:return full?text("Plasmids and ammo types","Плазмиды и типы патронов"):text("Ammo","Патроны");
-        case TOOLS:return full?text("Save, load and journals","Сохранение, загрузка и журналы"):text("More","Далее");
+        case TOOLS:return full?text("Save, load and options","Сохранение, загрузка и опции"):text("More","Далее");
         case MORE_MAIN:return full?text("Back to actions","Назад к действиям"):text("Back","Назад");
         case SETTINGS:return full?text("Additional settings","Дополнительно"):text("Options","Опции");
         default:return "";
@@ -1887,6 +2005,12 @@ final class GameControls extends View implements SensorEventListener {
         if(item<=PIE_CONTROL) {
             int control=PIE_CONTROL-item;
             if(!availableInRadial(control))return;
+            if(control==TouchLayout.INVENTORY) {
+                refreshInventory();
+                inventoryBar.open(SystemClock.uptimeMillis());
+                invalidate();
+                return;
+            }
             if(control==TouchLayout.PAUSE){activate(control);return;}
             item=control==TouchLayout.WEAPON?TouchInput.RELOAD:action(control);
         }
@@ -1956,8 +2080,8 @@ final class GameControls extends View implements SensorEventListener {
         if(hintText!=null&&remaining>0){postDelayed(hintCheck,remaining+50);return;}
         if((hintsSeen&HINT_LOOK)==0)offer(HINT_LOOK,"Drag on the right to look · hold Fire and drag to aim while shooting",
             "Ведите пальцем справа — обзор · держите «Огонь» и ведите — стрельба с прицеливанием");
-        else if(handsAllow(TouchLayout.WEAPON)&&(hintsSeen&HINT_WEAPON)==0)offer(HINT_WEAPON,"Reload: tap · cycle: swipe · hold and drag to choose a weapon or plasmid",
-            "Перезарядка — касание · смена — смахивание · удерживайте и ведите, чтобы выбрать оружие или плазмид");
+        else if(handsAllow(TouchLayout.WEAPON)&&(hintsSeen&HINT_WEAPON)==0)offer(HINT_WEAPON,reloadRadial?"Reload: tap · hold and drag to choose a weapon or plasmid":"Reload: tap · cycle: swipe",
+            reloadRadial?"Перезарядка — касание · удерживайте и ведите, чтобы выбрать оружие или плазмид":"Перезарядка — касание · смена — смахивание");
         else if((weaponSlots&HANDS_HOLDING)!=0&&(hintsSeen&HINT_AMMO)==0)offer(HINT_AMMO,"Hold the ammo counter to switch ammo types",
             "Удерживайте счётчик патронов, чтобы сменить тип боеприпасов");
         else if(vitalsControl&&(vehicleFlags&CONTEXT_VITALS)!=0&&(hintsSeen&HINT_VITALS)==0)offer(HINT_VITALS,"Health gauge: tap for a first aid kit · hold for more actions",
@@ -2046,9 +2170,10 @@ final class GameControls extends View implements SensorEventListener {
         dialog.show();
     }
     private final class ButtonOptions extends LinearLayout {
-        private final TextView sizeLabel;
-        private final SeekBar size;
+        private final TextView sizeLabel,opacityLabel;
+        private final SeekBar size,barOpacity;
         private final CheckBox screen,radial;
+        private final Button resetBar;
         private boolean refreshing;
 
         ButtonOptions() {
@@ -2056,7 +2181,9 @@ final class GameControls extends View implements SensorEventListener {
             setOrientation(VERTICAL);
             int padding=Math.round(24*dp);
             setPadding(padding,0,padding,0);
-            int[] ids=Arrays.stream(TouchLayout.ORDER).filter(GameControls.this::editable).toArray();
+            int[] ids=java.util.stream.IntStream.concat(
+                Arrays.stream(TouchLayout.ORDER).filter(GameControls.this::editable),
+                java.util.stream.IntStream.of(TouchLayout.INVENTORY)).toArray();
             String[] names=new String[ids.length];
             int selected=0;
             for(int i=0;i<ids.length;++i) {
@@ -2075,6 +2202,13 @@ final class GameControls extends View implements SensorEventListener {
             addView(size,new LayoutParams(-1,Math.round(44*dp)));
             screen=new CheckBox(getContext());screen.setText(text("Show on screen","Показывать на экране"));addView(screen);
             radial=new CheckBox(getContext());radial.setText(text("Show in radial menu","Показывать в радиальном меню"));addView(radial);
+            opacityLabel=new TextView(getContext());addView(opacityLabel);
+            barOpacity=new SeekBar(getContext());barOpacity.setMax(80);
+            barOpacity.setContentDescription(text("Weapon switch bar opacity","Прозрачность панели выбора оружия"));
+            addView(barOpacity,new LayoutParams(-1,Math.round(44*dp)));
+            resetBar=new Button(getContext());
+            resetBar.setText(text("Reset weapon switch bar","Сбросить панель выбора оружия"));
+            addView(resetBar);
             refresh();
 
             selection.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
@@ -2094,13 +2228,36 @@ final class GameControls extends View implements SensorEventListener {
             });
             screen.setOnCheckedChangeListener((box,checked)->place(TouchLayout.ON_SCREEN,checked));
             radial.setOnCheckedChangeListener((box,checked)->place(TouchLayout.IN_RADIAL,checked));
+            barOpacity.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                @Override public void onProgressChanged(SeekBar bar,int value,boolean user) {
+                    if(!user)return;
+                    inventoryOpacity=value+20;
+                    showOpacity();
+                    GameControls.this.invalidate();
+                }
+                @Override public void onStartTrackingTouch(SeekBar bar) {}
+                @Override public void onStopTrackingTouch(SeekBar bar) {}
+            });
+            resetBar.setOnClickListener(button->{
+                int bar=TouchLayout.INVENTORY;
+                customX[bar]=customY[bar]=Float.NaN;
+                customSize[bar]=0;
+                customDisplay[bar]=-1;
+                inventoryOpacity=100;
+                layoutDirty=true;
+                refresh();
+                GameControls.this.invalidate();
+            });
         }
         private void showSize(int diameter) {
             sizeLabel.setText(text("Size","Размер")+"  "+diameter+" dp");
         }
+        private void showOpacity() {
+            opacityLabel.setText(text("Opacity","Прозрачность")+"  "+inventoryOpacity+"%");
+        }
         private void refresh() {
             refreshing=true;
-            int mode=displayMode(editControl);
+            int mode=editControl==TouchLayout.INVENTORY?inventoryDisplayMode():displayMode(editControl);
             screen.setChecked((mode&TouchLayout.ON_SCREEN)!=0);
             radial.setChecked((mode&TouchLayout.IN_RADIAL)!=0);
             radial.setEnabled(editControl!=TouchLayout.MORE);
@@ -2108,11 +2265,17 @@ final class GameControls extends View implements SensorEventListener {
             int diameter=fixed?(int)TouchLayout.SIZE[TouchLayout.PAUSE]:
                 customSize[editControl]>0?customSize[editControl]:Math.round(buttonSize(editControl)/dp);
             size.setEnabled(!fixed);size.setProgress(diameter-(int)TouchLayout.MIN_DP);showSize(diameter);
+            int inventory=editControl==TouchLayout.INVENTORY?View.VISIBLE:View.GONE;
+            opacityLabel.setVisibility(inventory);
+            barOpacity.setVisibility(inventory);
+            resetBar.setVisibility(inventory);
+            barOpacity.setProgress(inventoryOpacity-20);
+            showOpacity();
             refreshing=false;
         }
         private void place(int location,boolean checked) {
             if(refreshing)return;
-            int mode=displayMode(editControl);
+            int mode=editControl==TouchLayout.INVENTORY?inventoryDisplayMode():displayMode(editControl);
             customDisplay[editControl]=checked?mode|location:mode&~location;
             layoutDirty=true;GameControls.this.invalidate();
         }

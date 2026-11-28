@@ -210,7 +210,7 @@ public class IosSpriteCheck {
     final TouchInput input=new TouchInput();
     final boolean[] iosSwitchOnRelease=new boolean[8];
     int iosNextId=-1,iosSelectorRow,iosSelectorItems,iosSelectorSelected=-1;
-    boolean iosNextHeld,iosSelectorOpen;
+    boolean iosNextHeld,iosSelectorOpen,reloadRadial,reloadDoubleTap;
     float[] iosSelectorRects=new float[12];
     long cursorContext=2;
     Runnable iosNextHold=/* HOLD */;

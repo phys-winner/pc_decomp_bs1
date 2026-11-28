@@ -365,19 +365,24 @@ function PortLayout()
       _root.centerBox.ReticleHolder._x = 480 + (_root.PortX_centerBox_ReticleHolder - 480) * S;
       _root.centerBox.ReticleHolder._y = 360 + (_root.PortY_centerBox_ReticleHolder - 360) * S;
    }
+   // The gauge art's centre is 337 of its own pixels above the registration point
+   // (retail icon / darkener / GlassCover). Pin that centre halfway between the
+   // top of the 720-tall stage and the reticle (25% of the screen) at every HUD scale.
    if(_root.centerBox.EnemyType != undefined && _root.PortXS_centerBox_EnemyType != undefined)
    {
       _root.centerBox.EnemyType._xscale = _root.PortXS_centerBox_EnemyType * S;
       _root.centerBox.EnemyType._yscale = _root.PortYS_centerBox_EnemyType * S;
       _root.centerBox.EnemyType._x = 480 + (_root.PortX_centerBox_EnemyType - 480) * S;
-      _root.centerBox.EnemyType._y = 360 + (_root.PortY_centerBox_EnemyType - 360) * S;
+      _root.centerBox.EnemyType._y = 180 + 337 * (_root.centerBox.EnemyType._yscale / 100);
    }
    if(_root.centerBox.FrozenHealth != undefined && _root.PortXS_centerBox_FrozenHealth != undefined)
    {
       _root.centerBox.FrozenHealth._xscale = _root.PortXS_centerBox_FrozenHealth * S;
       _root.centerBox.FrozenHealth._yscale = _root.PortYS_centerBox_FrozenHealth * S;
       _root.centerBox.FrozenHealth._x = 480 + (_root.PortX_centerBox_FrozenHealth - 480) * S;
-      _root.centerBox.FrozenHealth._y = 360 + (_root.PortY_centerBox_FrozenHealth - 360) * S;
+      _root.centerBox.FrozenHealth._y = 180 + 337 * (_root.centerBox.FrozenHealth._yscale / 100);
+      if(_root.PortY_centerBox_EnemyType != undefined)
+         _root.centerBox.FrozenHealth._y -= (_root.PortY_centerBox_EnemyType - _root.PortY_centerBox_FrozenHealth) * S;
    }
    if(_root.centerBox.focusArea != undefined && _root.PortXS_centerBox_focusArea != undefined)
    {

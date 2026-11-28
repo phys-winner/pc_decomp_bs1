@@ -15,7 +15,7 @@ from elf_identity import assert_runtime_identity
 class ShippingLibraryTest(unittest.TestCase):
     def test_real_strip_preserves_runtime_and_rejects_forged_payload(self):
         library = ROOT / "build/android/libbioshock.so"
-        strip = Path(os.environ["LOCALAPPDATA"]) / "Android/Sdk/ndk/27.2.12479018/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-strip.exe"
+        strip = Path(os.environ["LOCALAPPDATA"]) / "Android/Sdk/ndk/30.0.16248370/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-strip.exe"
         if not library.is_file():
             self.skipTest("Requires the built game library for the real strip regression")
         source = library.read_bytes()

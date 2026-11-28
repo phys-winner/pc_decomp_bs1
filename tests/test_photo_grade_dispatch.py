@@ -53,6 +53,8 @@ class GameActivity {
     static void nativeTouchReset(){++resets;held=0;}
     static boolean nativeTouchStick(float x,float y,long context){return true;}
     static boolean nativeTouchWeapon(int a,int b,long context){throw new AssertionError();}
+    static void nativeRadialAim(int mode,int commit){}
+    static boolean nativeTouchInventorySelect(int phase,int image,int itemClass,long context){return false;}
     static boolean nativeUiBegin(long expected){++flashBegins;return expected==context&&(context&3)==3;}
     static int nativeUiControl(long expected){return expected==context?UiTouchInput.TAP:-1;}
     static boolean nativeUiScroll(int rows,long expected){return expected==context;}
@@ -85,6 +87,7 @@ public final class PhotoDispatchCheck extends FixtureView {
     final boolean[] shown=new boolean[TouchLayout.COUNT];
     final float[] controlX=new float[TouchLayout.COUNT],controlY=new float[TouchLayout.COUNT],controlR=new float[TouchLayout.COUNT];
     float dp=1;final Runnable uiPoll=()->{},weaponHold=()->{},hintCheck=()->{};
+    final ReloadGesture reload=new ReloadGesture();
     final TouchInput input=new TouchInput(new TouchInput.Sink(){
         public void submit(float x,float y,float dx,float dy,int held){GameActivity.nativeTouch(x,y,dx,dy,held,cursorContext);}
         public boolean stick(float x,float y){return true;}public void reset(){GameActivity.nativeTouchReset();}
@@ -113,6 +116,21 @@ public final class PhotoDispatchCheck extends FixtureView {
     void activate(int control){throw new AssertionError();}void haptic(int type){throw new AssertionError();}
     boolean iosScheme(){return false;}boolean iosOnTouch(MotionEvent event){return false;}void clearIosPointers(){}
     void offer(int bit,String en,String ru){throw new AssertionError();}
+    static class InventoryBar {
+        static class Selection { int phase,image,itemClass; }
+        boolean open;
+        void cancel(){} void hide(){}
+        boolean down(int id,float x,float y,long time){return false;}
+        boolean owns(int id){return false;}
+        void move(int id,float x,float y,float slop){}
+        Selection up(int id,float x,float y,long time){return null;}
+        float[] tab(){return null;}
+    }
+    final InventoryBar inventoryBar=new InventoryBar();
+    boolean inventoryBarVisible(){return false;}
+    void prepareClassicLayout(){}
+    float[] classicStick; boolean staticStick;
+    void refreshInventory(){} void weaponTick(){}
 ''' + methods + r'''
     void event(int action,int id,float x,float y){assert onTouchEvent(new MotionEvent(action,id,x,y));}
     void hidden(){for(int i=0;i<TouchLayout.COUNT;++i)assert !visible(i):i;}
@@ -166,6 +184,7 @@ public final class PhotoDispatchCheck extends FixtureView {
             fixture = folder / 'PhotoDispatchCheck.java'
             command = [java / 'javac.exe', '--release', '8', '-encoding', 'UTF-8', '-d', folder,
                        touch, ROOT / 'android/app/src/org/bioshock/port/TouchLayout.java',
+                       ROOT / 'android/app/src/org/bioshock/port/ReloadGesture.java',
                        ROOT / 'android/app/src/org/bioshock/port/UiTouchInput.java', fixture]
             fixture.write_text(program, encoding='utf-8')
             compiled = subprocess.run(command, capture_output=True, text=True)
@@ -175,7 +194,7 @@ public final class PhotoDispatchCheck extends FixtureView {
             (out / 'dispatch-host.log').write_text(result.stdout + result.stderr)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             print(result.stdout, end='')
-            anchor = 'if(action==MotionEvent.ACTION_CANCEL) { releaseInput();return true; }'
+            anchor = 'if(action==MotionEvent.ACTION_CANCEL) { inventoryBar.cancel();releaseInput();return true; }'
             self.assertEqual(program.count(anchor), 1)
             old = program.replace(anchor, anchor + '\n        if((cursorContext&3)==1)return true;')
             fixture.write_text(old, encoding='utf-8')

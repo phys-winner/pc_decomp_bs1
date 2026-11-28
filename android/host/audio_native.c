@@ -37,6 +37,7 @@
 #define _GNU_SOURCE
 #define VOID_ANDROID_APP 1
 #include "host.h"
+#include "audio_stats.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <math.h>
@@ -261,6 +262,7 @@ static uint32_t last_response_us;            /* the latest fill that answered a 
 static int64_t null_anchor, summary_at;
 static __thread int64_t priority_at;         /* the game can restart its sound thread */
 static uint32_t errors;                      /* failed opens, lost routes and stalls */
+static uint64_t device_underruns;            /* across stream recreations */
 /* The summary's window: PCM the game committed and the producer's answers to
  * the callback: its wake-up, its wait for the machine, the game's own lock
  * and the render (when the producer woke, took the machine, began the fill). */
@@ -675,6 +677,7 @@ static void stream_tune(int64_t now)
         if (now - stream_started_ns >= START_GRACE_NS && size > 0 && burst > 0 && capacity > size)
             grown = AAudioStream_setBufferSizeInFrames(stream, size + burst < capacity ? size + burst : capacity);
         stat_xruns += xruns - stream_xruns;
+        device_underruns += (uint32_t)(xruns - stream_xruns);
         stream_xruns = xruns;
         audio_report(EV_XRUN, (int)grown, now);
         if (grown > size && audio_may_log(now))
@@ -780,6 +783,25 @@ static void summary(int64_t now)
 }
 
 /* ------------------------------------------------------------- the API */
+void void_audio_log_fmod_stats(uint32_t voices, uint32_t slots, uint32_t streaming_voices,
+                              uint32_t mix_buffers, uint64_t read_errors, uint64_t frames)
+{
+    unsigned streams = 0;
+#ifdef VOID_ANDROID_APP
+    pthread_mutex_lock(&device_lock);
+    streams = stream != NULL;
+    pthread_mutex_unlock(&device_lock);
+#endif
+    audio_log_message("[audio] stats backend=fmod voices=%u voice_slots=%u streaming_voices=%u "
+                      "buffers=%u streams=%u queued_bytes=%llu underruns=%u device_underruns=%llu "
+                      "read_errors=%llu rendered_frames=%llu fifo_in=%llu fifo_out=%llu",
+                      voices, slots, streaming_voices, mix_buffers, streams,
+                      (unsigned long long)((uint64_t)fifo_level() * 4u), atomic_load(&underruns),
+                      (unsigned long long)device_underruns, (unsigned long long)read_errors,
+                      (unsigned long long)frames, (unsigned long long)atomic_load(&fifo_in),
+                      (unsigned long long)atomic_load(&fifo_out));
+}
+
 uint32_t void_audio_open(uint32_t min_rate, uint32_t max_rate)
 {
     if (!fifo_va) fifo_va = void_galloc(FIFO_FRAMES * 4u);   /* lives as long as the process */
@@ -793,14 +815,19 @@ uint32_t void_audio_open(uint32_t min_rate, uint32_t max_rate)
     uint32_t rate = 48000u;
     if (rate > max_rate) rate = max_rate;
     if (rate < min_rate) rate = min_rate;
+#ifdef VOID_ANDROID_APP
+    pthread_mutex_lock(&device_lock);
+    /* The old callback owns fifo_out until close has joined it. Resetting
+     * either cursor sooner lets that callback publish an old position into
+     * the new FIFO, making its unsigned level look permanently full. */
+    stream_close();
+#endif
     atomic_store(&fifo_in, 0);
     atomic_store(&fifo_out, 0);
     atomic_store(&primed, 0);
     seen_underruns = atomic_load(&underruns);
     seen_underrun_frames = atomic_load(&underrun_frames);
 #ifdef VOID_ANDROID_APP
-    pthread_mutex_lock(&device_lock);
-    stream_close();
     retry_at = retry_delay = 0;
     prefer_normal = stalls = 0;
     uint64_t pause = void_audio_pause_state();

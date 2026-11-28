@@ -3,6 +3,8 @@
 
 #include <stddef.h>
 #include <stdint.h>
+
+int void_zip_read_deflated(int fd, const char *path, size_t length, uint32_t crc, void *output);
 #include <sys/stat.h>
 
 typedef struct {

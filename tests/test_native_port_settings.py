@@ -156,12 +156,30 @@ public class NativePortCheck {
         assert GameActivity.portSetting("touchSensitivity",null).equals("0.22");
         assert GameActivity.portSetting("fpsLimit",null).equals(Float.toString(59.94006f)):"D8: no saved choice is 60, not the top mode";
         assert GameActivity.portSetting("fpsChoices",null).equals("0,29.97003,45.0,59.94006,90.0,119.88012");
-        assert GameActivity.portSetting("renderResolutions",null).equals(
-            "50=1200 x 540 (50%),60=1440 x 648 (60%),70=1680 x 756 (70%),80=1920 x 864 (80%),90=2160 x 972 (90%),100=2400 x 1080 (100%)");
+        String rates=GameActivity.portSetting("renderResolutions",null);
+        assert rates.split(",").length==51 && rates.startsWith("50=1200 x 540 (50%),51=1220 x 549 (50.8%)");
+        assert rates.endsWith("100=2400 x 1080 (100%)");
         assert GameActivity.renderResolutions(2532,1170).equals(
-            "50=1266 x 585 (50%),70=1688 x 780 (66.7%),90=2110 x 975 (83.3%),100=2532 x 1170 (100%)");
+            "58=1266 x 585 (50%),74=1688 x 780 (66.7%),91=2110 x 975 (83.3%),100=2532 x 1170 (100%)");
+        assert GameActivity.portSetting("renderScale","55").equals("55");
+        assert GameActivity.portSetting("touchSensitivity","0.2375").equals("0.2375");
+        assert GameActivity.portSetting("touchSensitivity",null).equals("0.2375");
+        assert GameActivity.portSetting("touchSensitivity","0.23").equals("0.23");
+        assert new PortPreferences(a.files).getFloat("touchSensitivity",0)==0.23f;
+        assert GameActivity.portSetting("touchStickDeadZone","13").equals("13");
+        assert GameActivity.portSetting("touchStickDeadZone","41")==null;
         assert GameActivity.renderResolutions(2401,1080).equals("100=2401 x 1080 (100%)");
         assert GameActivity.portSetting("renderResolutions","1920 x 864")==null;
+        assert GameActivity.portSetting("reloadRadial",null).equals("0");
+        assert GameActivity.portSetting("reloadRadial","2")==null;
+        assert GameActivity.portSetting("reloadRadial","1").equals("1");
+        assert new PortPreferences(a.files).getBoolean("reloadRadial",false);
+        assert GameActivity.portSetting("reloadRadial","0").equals("0");
+        assert GameActivity.portSetting("reloadDoubleTap",null).equals("0");
+        assert GameActivity.portSetting("reloadDoubleTap","true")==null;
+        assert GameActivity.portSetting("reloadDoubleTap","1").equals("1");
+        assert new PortPreferences(a.files).getBoolean("reloadDoubleTap",false);
+        assert GameActivity.portSetting("reloadDoubleTap","0").equals("0");
         assert GameActivity.portSetting("cheats",null).equals("0")&&GameActivity.portSetting("cheats","on")==null;
         assert GameActivity.portSetting("cheats","1").equals("1")&&GameActivity.portSetting("cheats","0").equals("0");
         assert GameActivity.portSetting("cheats","1").equals("1");a.handler.drain();
@@ -212,7 +230,7 @@ public class NativePortCheck {
         assert new PortPreferences(a.files).getInt("playerFov",0)==110&&new PortPreferences(a.files).getInt("weaponFov",0)==68;
         assert GameActivity.portSetting("playerFov","54")==null&&GameActivity.portSetting("weaponFov","101")==null;
         int validSaves=a.saves;
-        for(String[] entry:new String[][]{{"renderer","../other"},{"fpsLimit","60"},{"fpsLimit","NaN"},{"touchScale","Infinity"},{"touchScale","0.649"},{"touchOpacity","1.01"},{"touchSensitivity","3.01"},{"touchGyro","5"},{"touchGyro","1.5"},{"mobileShaders","true"},{"touchInvertY","yes"},{"uiScale","1.51"},{"touchVehicleProfile","1"},{"renderScale","49"},{"renderScale","55"},{"renderScale","101"},{"upscaler","2"},{"upscaler","3"},{"unknown","1"},{"fpsChoices","60"},{"editLayout","0"},{"resetLayout",null},{"touchScheme","4"},{"touchScheme","-1"},{"iosUiScale","2.1"},{"iosUiScale","0.49"},{"hapticStrength","1.01"},{"haptic","yes"},{"touchAimAssist","2"}}){
+        for(String[] entry:new String[][]{{"renderer","../other"},{"fpsLimit","60"},{"fpsLimit","NaN"},{"touchScale","Infinity"},{"touchScale","0.649"},{"touchOpacity","1.01"},{"touchSensitivity","3.01"},{"touchGyro","5"},{"touchGyro","1.5"},{"mobileShaders","true"},{"touchInvertY","yes"},{"uiScale","1.51"},{"touchVehicleProfile","1"},{"renderScale","49"},{"renderScale","101"},{"upscaler","2"},{"upscaler","3"},{"unknown","1"},{"fpsChoices","60"},{"editLayout","0"},{"resetLayout",null},{"touchScheme","4"},{"touchScheme","-1"},{"iosUiScale","2.1"},{"iosUiScale","0.49"},{"hapticStrength","1.01"},{"haptic","yes"},{"touchAimAssist","2"}}){
             assert GameActivity.portSetting(entry[0],entry[1])==null:Arrays.toString(entry);
         }
         assert a.saves==validSaves:"Invalid input must not persist";
@@ -229,8 +247,13 @@ public class NativePortCheck {
         assert GameActivity.portSetting("touchUse",null).equals("0");
         assert GameActivity.portSetting("touchUse","1").equals("1");
         assert a.portPreferences.getInt("touchDisplayuse",-1)==(TouchLayout.ON_SCREEN|TouchLayout.IN_RADIAL);
+        assert GameActivity.portSetting("touchWeaponBar",null).equals("0");
+        assert GameActivity.portSetting("touchWeaponBar","1").equals("1");
+        assert new PortPreferences(a.files).getInt("touchDisplayinventory",-1)==(TouchLayout.ON_SCREEN|TouchLayout.IN_RADIAL);
+        a.portPreferences.put(TouchLayout.INVENTORY_OPACITY,48);
         assert GameActivity.portSetting("resetLayout","1").equals("1");
         for(String name:TouchLayout.NAMES)for(String key:layoutKeys)assert a.portPreferences.getString(key+name,"x").isEmpty();
+        assert new PortPreferences(a.files).getString(TouchLayout.INVENTORY_OPACITY,"x").isEmpty();
         assert a.portPreferences.getString("unrelated","").equals("keep");
         assert GameActivity.portSetting("editLayout","1").equals("1");
         assert a.controls.editors==0;a.handler.drain();assert a.controls.editors==1;

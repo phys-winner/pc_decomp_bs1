@@ -117,6 +117,7 @@ static void r10_fit(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh, int32_t 
 static void gpu_timer_frame(r10_device *d, int begin) { (void)d; (void)begin; }
 static void ring_next_segment(void) {}
 static void r10_note_present(void) { ++presented; }
+static void report_program_reuse(uint64_t frame) { (void)frame; }
 /* r10_failure.c: the renderer failure policy (production parks the thread; here it is counted). */
 static unsigned reported_lost, reported_start;
 static void r10_renderer_failed(int lost, const char *reason) { (void)reason; if (lost) ++reported_lost; else ++reported_start; }
@@ -225,6 +226,7 @@ enum { GL_VERTEX_SHADER, GL_FRAGMENT_SHADER, VOID_PERF_SHADER_COMPILE };
 static struct { int clip_distance, max_units; } caps = {1, 32};
 static char *clip_fragment_test;
 static int debug, gl_warm_thread;
+static uint64_t foreground_compiles, foreground_compile_ns;
 static r10_lib_shader vs = { .hash = 1, .type = 1, .flags = R10_LIB_CLIP_DISTANCE },
                       ps = { .hash = 2 }, plain_vs = { .hash = 3, .type = 1 };
 static const char program_cache_dir[] = "ShaderCache";

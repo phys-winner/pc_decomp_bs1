@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include "host.h"
 #include "input.h"
+#include "../render10/r10.h"
 #include <aaudio/AAudio.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
@@ -396,8 +397,7 @@ static void update_guest_clock(void)
 static void release_input(void)
 {
     pointer_remainder_x = pointer_remainder_y = 0;
-    for (unsigned vk = 1; vk < 256; ++vk) if (void_input_key_state(vk) < 0) void_input_key(vk, 0);
-    for (int i = 0; i < 8; ++i) void_input_mouse_button(i, 0);
+    void_input_physical_release(1);
     int32_t dx, dy, dz;
     uint8_t buttons[8], keys[256];
     void_input_keyboard_snapshot(keys);
@@ -568,16 +568,17 @@ JNIEXPORT jint JNICALL Java_org_bioshock_port_GameActivity_nativeStart(JNIEnv *e
                                                "BIOSHOCK_ENGINE_SINGLE_CORE",
                                                "BIOSHOCK_API_STATS", "BIOSHOCK_SHADERLIB10", "BIOSHOCK_R10_SHADERS", "BIOSHOCK_R10_SHADER_TRACE", "BIOSHOCK_R10_TRACE", "BIOSHOCK_R10_DEBUG", "BIOSHOCK_R10_OCCLUSION_WAIT", "BIOSHOCK_R10_WARM_THREADS",
                                                "BIOSHOCK_R10_OCCLUSION_PENDING_FRAMES", "BIOSHOCK_R10_OCCLUSION_PENDING_PERIOD",
-                                               "BIOSHOCK_R10_VERIFY_STREAM", "BIOSHOCK_R10_STREAM_FIX", "BIOSHOCK_R10_PIPE_AUDIT", "BIOSHOCK_R10_PIPE_REUSE", "BIOSHOCK_PANVK_OPTS",
+                                               "BIOSHOCK_R10_FULL_EFFECTS", "BIOSHOCK_R10_VERIFY_STREAM", "BIOSHOCK_R10_STREAM_FIX", "BIOSHOCK_R10_PIPE_AUDIT", "BIOSHOCK_R10_PIPE_REUSE", "BIOSHOCK_PANVK_OPTS",
                                                "BIOSHOCK_DUMP_PROPERTIES", "BIOSHOCK_DSOUND_STALL", "BIOSHOCK_HOLD_SAMPLER",
                                                "BIOSHOCK_HUD_ASPECT", "BIOSHOCK_HUD_LAYOUT", "BIOSHOCK_HUD_TRACE",
                                                "BIOSHOCK_HUD_SCALE", "BIOSHOCK_HUD_CLEAR", "BIOSHOCK_HUD_SHIFTMODE", "BIOSHOCK_SLOW_CALLS", "BIOSHOCK_PRESENT_RELEASE",
-                                               "BIOSHOCK_QA_CONSOLE", "BIOSHOCK_QA_FIXED_DT", "BIOSHOCK_QA_FPS_45", "BIOSHOCK_HIGH_REFRESH",
+                                               "BIOSHOCK_QA_CONSOLE", "BIOSHOCK_QA_CONSOLE_FILE", "BIOSHOCK_QA_FIXED_DT", "BIOSHOCK_QA_FPS_45", "BIOSHOCK_HIGH_REFRESH",
                                                "BIOSHOCK_LOADING_BACKOFF", "BIOSHOCK_NATIVE_ZLIB", "BIOSHOCK_NATIVE_CRT",
                                                "BIOSHOCK_FMOD_OUTPUT", "BIOSHOCK_FMOD_RATE", "BIOSHOCK_BINK_OUTPUT", "BIOSHOCK_BINK_THREADED_IO", "BIOSHOCK_BINK_TRACE",
                                                "BIOSHOCK_AUDIO_URGENT", "BIOSHOCK_TEXTURE_PACK", "BIOSHOCK_ADPF", "BIOSHOCK_ADPF_TARGET",
                                                "BIOSHOCK_SCRIPT_CYCLES", "BIOSHOCK_FREEVERB_MEMORY", "BIOSHOCK_VERBOSE",
-                                               "BIOSHOCK_QA_CRASH", "BIOSHOCK_SAVE_GUARD" };
+                                               "BIOSHOCK_NATIVE_UI", "BIOSHOCK_HUD_TARGET_TOP", "BIOSHOCK_QA_CRASH", "BIOSHOCK_SAVE_GUARD",
+                                               "BIOSHOCK_SAVE_TRACE", "BIOSHOCK_SAVE_STALL", "BIOSHOCK_QA_INPUT_TRACE" };
         char path[1100], line[1024];   /* a QA console list of every level is ~300 characters */
         snprintf(path, sizeof path, "%s/perf-flags.env", data_dir);
         FILE *flags = fopen(path, "r");
@@ -656,6 +657,12 @@ void void_bioshock_request_navigation(void);
 void void_bioshock_request_medical_navigation(void);
 int void_bioshock_request_cheat(int index);
 
+static int input_trace(void)
+{
+    const char *value = getenv("BIOSHOCK_QA_INPUT_TRACE");
+    return value && !strcmp(value, "1");
+}
+
 JNIEXPORT jboolean JNICALL Java_org_bioshock_port_GameActivity_nativeCheat(JNIEnv *env, jclass type, jint index)
 {
     (void)env; (void)type;
@@ -666,12 +673,70 @@ JNIEXPORT void JNICALL Java_org_bioshock_port_GameActivity_nativeKey(JNIEnv *env
 {
     (void)env; (void)type;
     if (vk == 13) void_log("[input] native Enter down=%d", down);
+    if (input_trace()) void_log("[physical] key vk=%02X dik=%02X down=%d", vk, void_vk_to_dik(vk), down);
     /* QA travel/console keys exist only for private profiles whose perf-flags.env sets
      * BIOSHOCK_QA_CONSOLE; a player's keyboard F10/F11 reach the game unchanged. */
     const char *qa_console = getenv("BIOSHOCK_QA_CONSOLE");
+    if (!qa_console || !*qa_console) qa_console = getenv("BIOSHOCK_QA_CONSOLE_FILE");
     if (qa_console && *qa_console && down && vk == 0x79) void_bioshock_request_navigation();
     if (qa_console && *qa_console && down && vk == 0x7A) void_bioshock_request_medical_navigation();
     if (vk > 0 && vk < 256) void_input_key((uint32_t)vk, down);
+}
+
+/* The View is already in the display's logical orientation. Vulkan applies
+ * its surface pre-transform after fitting this same landscape rectangle. */
+static int mouse_output_point(float *x, float *y, int width, int height, int render_width, int render_height)
+{
+    int32_t left, top, fitted_width, fitted_height;
+    r10_fit(render_width, render_height, width, height, &left, &top, &fitted_width, &fitted_height);
+    if (fitted_width <= 0 || fitted_height <= 0) { *x = *y = 0; return 0; }
+    float u = (*x - left) / fitted_width, v = (*y - top) / fitted_height;
+    *x = fminf(render_width - 1, fmaxf(0, u * render_width));
+    *y = fminf(render_height - 1, fmaxf(0, v * render_height));
+    return u >= 0.f && u < 1.f && v >= 0.f && v < 1.f;
+}
+
+JNIEXPORT void JNICALL Java_org_bioshock_port_GameActivity_nativeMouse(JNIEnv *env, jclass type,
+    jfloat x, jfloat y, jint width, jint height, jint buttons, jint wheel, jlong context, jboolean hover)
+{
+    (void)env; (void)type;
+    int absolute = width > 0 && height > 0, inside = 1;
+    if (!isfinite(x) || !isfinite(y) || fabsf(x) > 65536 || fabsf(y) > 65536) return;
+    if (absolute) {
+        int render_width, render_height;
+        void_input_screen_size(&render_width, &render_height);
+        if (render_width <= 0 || render_height <= 0) return;
+        inside = mouse_output_point(&x, &y, width, height, render_width, render_height);
+    }
+    if (!void_input_physical_mouse((uint64_t)context, absolute, x, y, inside, buttons & 31, wheel)) return;
+    if (input_trace()) {
+        static unsigned absolute_logs, relative_logs;
+        static unsigned previous_buttons;
+        if (absolute && (hover || absolute_logs++ < 32))
+            void_log("[physical] %s x=%.1f y=%.1f inside=%d", hover ? "hover" : "cursor",
+                (double)x, (double)y, inside);
+        if (!absolute && (x || y) && relative_logs++ < 32)
+            void_log("[physical] look dx=%.3f dy=%.3f", (double)x, (double)y);
+        if ((unsigned)buttons != previous_buttons) {
+            void_log("[physical] buttons mask=%02X", buttons);
+            previous_buttons = (unsigned)buttons;
+        }
+        if (wheel) void_log("[physical] wheel delta=%d", wheel);
+    }
+}
+
+JNIEXPORT void JNICALL Java_org_bioshock_port_GameActivity_nativePhysicalRelease(JNIEnv *env, jclass type, jboolean keyboard)
+{
+    (void)env; (void)type;
+    void_input_physical_release(keyboard != JNI_FALSE);
+}
+
+JNIEXPORT void JNICALL Java_org_bioshock_port_GameActivity_nativeCaptureState(JNIEnv *env, jclass type,
+    jboolean requested, jboolean captured, jlong context)
+{
+    (void)env; (void)type;
+    if (input_trace()) void_log("[physical] capture requested=%d actual=%d mode=%u",
+        requested, captured, (unsigned)context & 3u);
 }
 
 JNIEXPORT void JNICALL Java_org_bioshock_port_GameActivity_nativeButton(JNIEnv *env, jclass type, jboolean down)

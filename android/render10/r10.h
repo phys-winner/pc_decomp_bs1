@@ -437,6 +437,7 @@ struct r10_device {
     uint64_t submitted, completed;   /* backend submission serials */
     uint32_t exception_mode;
     uint32_t bb_width, bb_height;    /* the swap chain's back buffer */
+    uint32_t bb_base_width, bb_base_height; /* selected fullscreen mode before native UI mapping */
     r10_resource *backbuffer;        /* the swap chain's back buffer (not referenced) */
     uint32_t display_width, display_height;
     float fps_limit;

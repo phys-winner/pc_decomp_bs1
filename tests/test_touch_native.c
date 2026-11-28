@@ -25,6 +25,10 @@ int void_bioshock_touch_enabled(void) { return controls_enabled; }
 static int aim_active;
 int void_bioshock_touch_aim_active(void) { return aim_active; }
 
+static int radial_drives,radial_closes,driven_mode=-1,closed_commit=-1;
+void void_bioshock_radial_drive(int mode) { ++radial_drives;driven_mode=mode; }
+void void_bioshock_radial_close(int commit) { ++radial_closes;closed_commit=commit; }
+
 int main(void)
 {
     uint8_t pad[16],buttons[8],keys[256];int32_t dx,dy,dz;
@@ -275,15 +279,43 @@ int main(void)
     static const uint8_t bindings[28] = {
         0,0,32,'C','E',0,0,27,0x77,0x78,'Q','L','M',
         0x70,0x71,0x72,0x73,0x74,0x75,'B','T','Z',0xA2,
-        'R','F','V','H',0xA0
+        'R','F','V','H',0
     };
-    for(unsigned bit=2;bit<28;++bit) if(bit!=5 && bit!=6) {
+    for(unsigned bit=2;bit<27;++bit) if(bit!=5 && bit!=6) {
         assert(touch_submit(0,0,0,0,1u<<bit,touch_cursor_context));
         assert(void_input_key_state(bindings[bit])<0);
         assert(touch_submit(0,0,0,0,0,touch_cursor_context));
         assert(void_input_key_state(bindings[bit])>=0);
     }
     published=1;publication[0]=1;++publication[1];touch_observe_game();
+    /* Picker is a shoulder + movie call, never the old Shift key binding. */
+    for(int mode=0;mode<2;++mode)for(int cancel=0;cancel<2;++cancel){
+        int drives=radial_drives,closes=radial_closes;
+        void_input_radial_aim(mode,0);
+        assert(touch_submit(0,0,0,0,TOUCH_PICKER,touch_cursor_context));
+        radial_service();assert(radial_drives==drives+1 && driven_mode==mode);
+        assert(touch_stick(.75f,.25f,touch_cursor_context));
+        assert(void_input_touch_pad(0,pad));
+        uint16_t shoulder;memcpy(&shoulder,pad+4,2);assert(shoulder==(mode ? 0x100 : 0x200));
+        /* Late mode requests and changed equipped-hands flags cannot switch touch shoulders. */
+        touch_vehicle_flags = mode ? 0 : 1u << 28;
+        void_input_radial_aim(1-mode,0);radial_service();
+        assert(driven_mode==mode && radial_mode==mode);
+        for(int direction=0;direction<8;++direction){
+            float angle=direction*3.14159265f/4;
+            assert(touch_stick(cosf(angle),sinf(angle),touch_cursor_context));
+            radial_service();assert(driven_mode==mode && radial_mode==mode);
+            assert(void_input_touch_pad(0,pad));memcpy(&shoulder,pad+4,2);
+            assert(shoulder==(mode ? 0x100 : 0x200));
+        }
+        assert(void_input_key_state(0xA0)>=0);
+        void_input_radial_aim(1-mode,1);
+        if(cancel)void_input_touch_reset();else assert(touch_submit(0,0,0,0,0,touch_cursor_context));
+        assert(radial_close_pending);radial_service();
+        assert(radial_closes==closes+1 && closed_commit==!cancel && !radial_close_pending);
+        assert(!touch_pad_buttons && !touch_right_x && !touch_right_y);
+        radial_service();assert(radial_closes==closes+1);
+    }
     uint64_t ios_context=touch_cursor_context;
     assert(touch_weapon(8,7,ios_context) && weapon_pending==((8u<<8)|8u));
     assert(!touch_weapon(8,8,ios_context) && !touch_weapon(9,22,ios_context));
@@ -292,7 +324,7 @@ int main(void)
     assert(!touch_weapon(10,1,ios_context) && !touch_weapon(8,1,ios_context+4));
     publication[0]=2;++publication[1];touch_observe_game();
     assert(!touch_weapon(8,1,touch_cursor_context) && !touch_weapon(9,1,touch_cursor_context));
-    puts("PASS BioShock bindings: F8/F9, F1-F6, Q/B, Z, M, T, H, Ctrl walking, Shift weapon selection");
+    puts("PASS BioShock bindings: F8/F9, F1-F6, Q/B, Z, M, T, H, Ctrl walking, radial shoulder selection");
     puts("PASS PC menu mode: virtual pad disconnects with UseController=0; gameplay reconnects; absent-player behavior unchanged");
     puts("PASS real production input: persistent analog/XInput16, fractional look, short/rapid edges, source ownership, repeated cancel/neutral release ledger, stale event removal, wheel reset, invalid-packet fail-neutral");
     puts("PASS eager neutral gameplay XInput0 before contact/after reset/vehicleepoch; UI/loading disconnect, physicalowners andslots1..3 preserved, getter leavesqueues untouched; legacyunknown unchanged");

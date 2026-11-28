@@ -64,7 +64,7 @@ SPIRV_CROSS = ROOT / "reference/spirv-cross"
 COMPAT = ROOT / "tools/shaderlib10/compat"
 TREE = WORK / "tree"
 SDK = Path(os.environ.get("ANDROID_SDK_ROOT", Path.home() / "AppData/Local/Android/Sdk"))
-SHADER_TOOLS = SDK / "ndk/27.2.12479018/shader-tools/windows-x86_64"
+SHADER_TOOLS = Path(os.environ.get("ANDROID_NDK_HOME", SDK / "ndk/30.0.16248370")) / "shader-tools/windows-x86_64"
 MAGIC = b"BS10SHL3"
 VERSION = 3
 # Compile flags of FShaderCompiler10::CompileShader (Bioshock.exe 0x109B9610: D3D10_SHADER_OPTIMIZATION_LEVEL1).

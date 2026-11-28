@@ -24,6 +24,41 @@ def production_function(source, signature):
     return source[start:end]
 
 
+SAVE_FUNCTIONS = [
+    "static int under(", "static int profile_save_path(", "static int save_guard_enabled(",
+    "static int save_tree_path(", "static void save_fs_log(", "static void save_stall(",
+    "static int save_validate_fd(", "static int save_same_file(", "static int save_quarantine(",
+    "static int save_transient_error(", "static int save_skip_damaged(",
+    "void void_bioshock_save_delete_intent(int intent)\n{", "void void_bioshock_save_overwrite_end(void)\n{",
+    "static int profile_header_path(", "static int save_private_path(", "static int save_write_kind(",
+    "static int save_sync_directory(",
+    "static int save_trash_path(", "static int save_trash_make(", "static const char *save_trash_entry(",
+    "static int save_names_compare(", "static char **save_folder_names(", "static void save_free_names(",
+    "static int save_soft_delete(", "static int save_delete_slot(", "static int save_copy_contents(",
+    "static int save_keep_previous(", "static int save_file_valid(",
+    "static int save_restore_previous(const char *path)\n{", "static long long save_mtime_ms(",
+    "static int save_recover_pending(", "int void_bioshock_save_recover(const char *saves)\n{",
+    "static int save_finish(", "static uint32_t create_save_writer(", "WINAPI_EXPORT(K32, WriteFile, 5)",
+    "static uint32_t copy_file(const char *from, const char *to, int fail_if_exists)\n{",
+]
+
+
+def production_source():
+    """The production save functions of files.c, in definition order, for the C tests."""
+    source = (ROOT / "android/host/files.c").read_text(encoding="utf-8")
+    code = "extern const char *void_bioshock_save_damage(FILE *, uint64_t, int *);\n"
+    code += "static int save_restore_previous(const char *path);\n"
+    code += "static _Thread_local int save_delete_intent;\nstatic _Thread_local char save_replaced[2048];\n"
+    code += "#define CREATE_NEW_ 1u\n#define CREATE_ALWAYS_ 2u\n#define OPEN_EXISTING_ 3u\n"
+    code += "#define OPEN_ALWAYS_ 4u\n#define TRUNCATE_EXISTING_ 5u\n"
+    code += "#define ERROR_PATH_NOT_FOUND_ 3u\n"
+    code += "static char *to_host(const char *path, int *parent, char *unused)\n"
+    code += "{ (void)unused; *parent = 1; return strdup(path); }\n"
+    code += "static void listing_forget_parent(const char *path, int dir) { (void)path; (void)dir; }\n"
+    code += "int void_bioshock_save_recover(const char *saves);\n"
+    return code + "\n".join(production_function(source, signature) for signature in SAVE_FUNCTIONS)
+
+
 def compact(value):
     output = bytearray([value & 0x3f])
     value >>= 6
@@ -125,15 +160,7 @@ class BioshockSaveTest(unittest.TestCase):
         })
 
     def test_production_atomic_writer_and_quarantine(self):
-        source = (ROOT / "android/host/files.c").read_text(encoding="utf-8")
-        signatures = ["static int under(", "static int profile_save_path(",
-                      "static int save_guard_enabled(", "static int save_validate_fd(",
-                      "static int save_same_file(", "static int save_quarantine(",
-                      "static int save_skip_damaged(", "static int save_finish(",
-                      "static uint32_t create_save_writer(", "WINAPI_EXPORT(K32, WriteFile, 5)"]
-        code = "extern const char *void_bioshock_save_damage(FILE *, uint64_t, int *);\n"
-        code += "\n".join(production_function(source, signature) for signature in signatures)
-        (ROOT / self.folder / "save-io-production.inc").write_bytes(code.encode("utf-8"))
+        (ROOT / self.folder / "save-io-production.inc").write_bytes(production_source().encode("utf-8"))
         fixture = self.folder / "io-valid.bsb"
         (ROOT / fixture).write_bytes(make_save())
         data = self.folder / "profile"

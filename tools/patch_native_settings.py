@@ -442,7 +442,6 @@ def build(output):
         title_art = sprite([place(287, 1)])
         # Six rows per column leave room for every touch preference above the status line.
         rows = []
-        fov_sliders = {}
         for row in range(12):
             center, left, right = [native_button("Caption", f"_root.PortAdjust({row},{direction});",
                 f"_root.PortFocus({row},{row * 3 + part});", width, 56,
@@ -450,28 +449,27 @@ def build(output):
                 for part, (direction, width) in enumerate(((1, 300), (-1, 60), (1, 60)))]
             children = [place(focus_skin, 1, name="Focus", sx=440 / 256, sy=56 / 32), place(center, 2, name="Value"),
                         place(left, 3, -190, name="Left", sx=-1), place(right, 4, 190, name="Right")]
-            if row in (3, 7):
-                hit = copy.deepcopy(definitions["278"])
-                hit_id = allocate()
-                hit.set("buttonId", str(hit_id))
-                hit_record = next(r for r in definitions["227"].find("characters") if r.get("buttonStateHitTest") == "true")
-                hit.find("characters")[:] = [copy.deepcopy(hit_record)]
-                events = hit.find("actions")
-                outside = copy.deepcopy(events[1])
-                outside.set("condOverDownToOverUp", "false")
-                outside.set("condOutDownToIdle", "true")
-                events.append(outside)
-                added.append(hit)
-                leave = f"_root.PortFovRelease(); _root.PortBlur({row * 3});"
-                for event, body in (("press", f"_root.PortFovPress({row});"), ("rollOver", f"_root.PortFocus({row},{row * 3});"),
-                                    ("release", "_root.PortFovRelease();"), ("rollOut", leave), ("releaseOutside", leave)):
-                    action(f"DefineButton2_{hit_id}/BUTTONCONDACTION on({event}).as", f"on({event}){{\n{body}\n}}\n")
-                fov_hit = place(hit_id, 1, -3.5 * 300 / 257, 0.5 * 56 / 33, sx=300 / 257, sy=56 / 33)
-                thumb = sprite([place(66, 1, -.22, .4, sx=.055, sy=.4)])
-                fov = sprite([fov_hit, place(text("Caption", 300), 2, -150, -21),
-                              place(118, 3, 0, 12, sx=252 / 749, sy=.32), place(thumb, 4, 0, 15, "Thumb")])
-                fov_sliders[row] = (fov_hit, 410 if row == 3 else 870, 480)
-                children.append(place(fov, 5, name="Fov"))
+            hit = copy.deepcopy(definitions["278"])
+            hit_id = allocate()
+            hit.set("buttonId", str(hit_id))
+            # Keep the same up/over/down artwork as the other option rows.
+            # A hit-test-only button is invisible when PortLayout moves Value offscreen.
+            hit.find("characters")[:] = copy.deepcopy(list(definitions["227"].find("characters")))
+            events = hit.find("actions")
+            outside = copy.deepcopy(events[1])
+            outside.set("condOverDownToOverUp", "false")
+            outside.set("condOutDownToIdle", "true")
+            events.append(outside)
+            added.append(hit)
+            leave = f"_root.PortBlur({row * 3});"
+            for event, body in (("press", f"_root.PortSliderPress({row});"), ("rollOver", f"_root.PortFocus({row},{row * 3});"),
+                                ("release", "_root.PortSliderRelease();"), ("rollOut", leave), ("releaseOutside", "_root.PortSliderRelease(); " + leave)):
+                action(f"DefineButton2_{hit_id}/BUTTONCONDACTION on({event}).as", f"on({event}){{\n{body}\n}}\n")
+            slider_hit = place(hit_id, 1, -3.5 * 300 / 257, 0.5 * 56 / 33, sx=300 / 257, sy=56 / 33)
+            thumb = sprite([place(66, 1, -.22, .4, sx=.055, sy=.4)])
+            slider = sprite([slider_hit, place(text("Caption", 300), 2, -150, -21),
+                          place(118, 3, 0, 12, sx=252 / 749, sy=.32), place(thumb, 4, 0, 15, "Thumb")])
+            children.append(place(slider, 5, name="Slider"))
             row_sprite = sprite(children)
             # Placed where the two-column layout puts them; the script moves them per section.
             rows.append(place(row_sprite, 10 + row, 410 if row < 6 else 870, 312 + (row % 6) * 56, "Row" + str(row)))
@@ -633,9 +631,9 @@ def build(output):
             common += "\n_root.PortOriginal_" + name + "=_root." + name + ";\n"
         common += PORT_NAVIGATION + slider_bounds_script(frame_slider_bounds)
         common += "\n" + graphics_script.read_text(encoding="utf-8")
-        for row, (hit, x, y) in fov_sliders.items():
-            for edge, value, origin in zip(("left", "top", "right", "bottom"), placed_bounds(hit, characters, hit_test=True), (x, y, x, y)):
-                common += f"_root.PortFovSlider{row}_{edge} = {value / 20 + origin:.9f};\n"
+        # Every port slider uses the same hit shape. The movie supplies the active rows and their offsets.
+        for edge, value in zip(("left", "top", "right", "bottom"), placed_bounds(slider_hit, characters, hit_test=True)):
+            common += f"_root.PortSettingSlider_{edge} = {value / 20:.9f};\n"
         action("frame_1/DoAction_2.as", common)
         options = (exported / "frame_6/DoAction.as").read_text(encoding="utf-8")
         options = options.replace("function AcceptOrSelect(", "function PortOriginal_AcceptOrSelect(", 1)

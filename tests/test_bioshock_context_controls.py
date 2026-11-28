@@ -55,88 +55,64 @@ class PlayStationPromptCheck {
 
     def test_external_input_detection_and_dialog_lifecycle(self):
         activity = (ROOT / "android/app/src/org/bioshock/port/GameActivity.java").read_text(encoding="utf-8")
-        pad = (ROOT / "android/app/src/org/bioshock/port/GamepadInput.java").read_text(encoding="utf-8")
         methods = "\n".join(touch_checks.TouchControlsTest._method(activity, name) for name in (
-            "private void inputDevicesChanged()", "private void offerTouchVisibility()", "static boolean shouldOfferTouch("))
-        detection = "\n".join(touch_checks.TouchControlsTest._method(pad, name) for name in (
-            "static boolean isGamepad(", "static boolean externalInputAttached()"))
+            "private void updateControllerPrompt()", "private void offerTouchVisibility()", "static boolean shouldOfferTouch("))
+        methods = methods.replace("android.widget.CheckBox", "CheckBox")
         source = r'''
-import java.util.*;
-class MotionEvent {static final int AXIS_X=0,AXIS_Y=1;}
-class InputDevice {
-    static final int SOURCE_GAMEPAD=0x401,SOURCE_JOYSTICK=0x1000010,SOURCE_MOUSE=0x2002,SOURCE_TOUCHPAD=0x100008,KEYBOARD_TYPE_ALPHABETIC=2;
-    static final LinkedHashMap<Integer,InputDevice> all=new LinkedHashMap<>();
-    final String name;final int sources,keyboard;final boolean virtual,axes;
-    InputDevice(String n,int s,int k,boolean v,boolean a){name=n;sources=s;keyboard=k;virtual=v;axes=a;}
-    static int[] getDeviceIds(){int[]ids=new int[all.size()];int i=0;for(int id:all.keySet())ids[i++]=id;return ids;}
-    static InputDevice getDevice(int id){return all.get(id);}
-    boolean isVirtual(){return virtual;}int getSources(){return sources;}int getKeyboardType(){return keyboard;}
-    boolean supportsSource(int source){return (sources&source)==source;}
-    String getName(){return name;}Object getMotionRange(int axis,int source){return axes?this:null;}
+class GamepadInput {boolean attached; boolean present(){return attached;}}
+class CheckBox {boolean checked;CheckBox(Object context){}void setText(String text){}boolean isChecked(){return checked;}}
+class Preferences {
+    boolean enabled=true,disabled;
+    boolean getBoolean(String k,boolean d){return k.equals("touchEnabled")?enabled:disabled;}
+    void put(String k,boolean v){if(k.equals("touchEnabled"))enabled=v;else if(k.equals("touchInputPromptDisabled"))disabled=v;else throw new AssertionError(k);}
 }
-class GamepadInput { /* DETECTION */ }
-class Preferences {boolean enabled=true;boolean getBoolean(String k,boolean d){return enabled;}void put(String k,boolean v){assert k.equals("touchEnabled");enabled=v;}}
 class Controls {boolean ready=true;int releases,reloads;boolean canOfferInputPrompt(){return ready;}void release(){++releases;}void reloadSettings(){++reloads;}}
 class AlertDialog {
     interface Click{void click(Object d,int which);}interface Dismiss{void dismiss(Object d);}
-    Click positive,negative;Dismiss dismissed;boolean shown;
+    Click positive,negative;Dismiss dismissed;boolean shown;CheckBox remember;
     void show(){shown=true;}void dismiss(){if(shown){shown=false;if(dismissed!=null)dismissed.dismiss(this);}}
     void setOnDismissListener(Dismiss d){dismissed=d;}
     static class Builder {
         final AlertDialog dialog=new AlertDialog();Builder(Object activity){}
+        Object getContext(){return this;}Builder setView(CheckBox box){dialog.remember=box;return this;}
         Builder setTitle(String t){return this;}Builder setMessage(String t){return this;}
         Builder setNegativeButton(String t,Click f){dialog.negative=f;return this;}
         Builder setPositiveButton(String t,Click f){dialog.positive=f;return this;}AlertDialog create(){return dialog;}
     }
 }
 public class InputDialogCheck {
+    final GamepadInput gamepad=new GamepadInput();
     boolean started=true,activityResumed=true,surfaceReady=true,focused=true,externalInputAttached,inputPrompted,paused;
     int status=Integer.MAX_VALUE,pauses,saves;AlertDialog inputDialog,pauseDialog;final Controls controls=new Controls();final Preferences portPreferences=new Preferences();
     boolean hasWindowFocus(){return focused;}int nativeStatus(){return status;}void nativePause(boolean p){paused=p;++pauses;}
     String text(String a,String b){return a;}void savePortSettings(Object x){++saves;}void immersive(){}
     /* METHODS */
-    static void devices(InputDevice... devices){InputDevice.all.clear();for(int i=0;i<devices.length;i++)InputDevice.all.put(i+1,devices[i]);}
-    static void device(String n,int s,int k,boolean v,boolean axes){devices(new InputDevice(n,s,k,v,axes));}
     public static void main(String[]args){
-        for(String n:new String[]{"fingerprint","uinput-fpc-key","uinput-goodix-fingerprint"}){
-            device(n,InputDevice.SOURCE_GAMEPAD,2,false,true);assert !GamepadInput.externalInputAttached();
-        }
-        device("Virtual keyboard",0,2,true,false);assert !GamepadInput.externalInputAttached();
-        device("sensor",InputDevice.SOURCE_JOYSTICK,0,false,false);assert !GamepadInput.externalInputAttached();
-        device("USB keyboard",0,2,false,false);assert !GamepadInput.externalInputAttached();
-        device("USB mouse",InputDevice.SOURCE_MOUSE,0,false,false);assert !GamepadInput.externalInputAttached();
-        devices(new InputDevice("USB keyboard",0,2,false,false),new InputDevice("USB mouse",InputDevice.SOURCE_MOUSE,0,false,false));
-        assert GamepadInput.externalInputAttached();
-        devices(new InputDevice("USB mouse",InputDevice.SOURCE_MOUSE,0,false,false),new InputDevice("USB keyboard",0,2,false,false));
-        assert GamepadInput.externalInputAttached();
-        devices(new InputDevice("Virtual keyboard",0,2,true,false),new InputDevice("USB mouse",InputDevice.SOURCE_MOUSE,0,false,false));
-        assert !GamepadInput.externalInputAttached();
-        device("pad",InputDevice.SOURCE_JOYSTICK,0,false,true);assert GamepadInput.externalInputAttached();
-        device("pad",InputDevice.SOURCE_GAMEPAD,0,false,false);assert GamepadInput.externalInputAttached();
-        for(boolean ext:new boolean[]{false,true})for(boolean enabled:new boolean[]{false,true})
-            assert shouldOfferTouch(ext,enabled)==(ext==enabled):"mismatch prompt state ext="+ext+" enabled="+enabled;
-        InputDialogCheck a=new InputDialogCheck();a.externalInputAttached=true;a.controls.ready=false;a.offerTouchVisibility();assert !a.inputPrompted&&a.inputDialog==null;
+        InputDialogCheck a=new InputDialogCheck();
+        a.gamepad.attached=true;a.controls.ready=false;a.updateControllerPrompt();
+        assert !a.inputPrompted&&a.inputDialog==null;
         a.controls.ready=true;a.focused=false;a.offerTouchVisibility();assert !a.inputPrompted;
         a.focused=true;a.offerTouchVisibility();assert a.paused&&a.inputDialog.shown&&a.controls.releases==1;
-        AlertDialog first=a.inputDialog;int pausedOnce=a.pauses; a.offerTouchVisibility();
-        assert a.inputDialog==first&&a.controls.releases==1&&a.pauses==pausedOnce;
-        InputDevice.all.clear();a.inputDevicesChanged();
-        assert !a.externalInputAttached&&a.inputDialog==null&&!a.inputPrompted&&!a.paused;
-        a.offerTouchVisibility();assert a.inputDialog==null&&a.controls.releases==1;
-        a.portPreferences.enabled=false;a.offerTouchVisibility();assert a.inputDialog!=null&&a.paused;
-        AlertDialog enabling=a.inputDialog;enabling.positive.click(enabling,1);enabling.dismiss();
-        assert a.portPreferences.enabled&&a.controls.reloads==1&&a.saves==1&&!a.paused;
-        device("USB keyboard",0,2,false,false);a.inputDevicesChanged();assert a.inputDialog==null&&!a.externalInputAttached;
-        devices(new InputDevice("USB keyboard",0,2,false,false),new InputDevice("USB mouse",InputDevice.SOURCE_MOUSE,0,false,false));
-        a.inputDevicesChanged();assert a.inputDialog!=null&&a.externalInputAttached;
-        AlertDialog disabling=a.inputDialog;disabling.positive.click(disabling,1);disabling.dismiss();assert !a.portPreferences.enabled&&a.controls.reloads==2;
-        a.offerTouchVisibility();assert a.inputDialog==null&&!a.inputPrompted;
-        InputDevice.all.clear();a.inputDevicesChanged();assert a.inputDialog!=null&&!a.externalInputAttached;
+        AlertDialog first=a.inputDialog;a.offerTouchVisibility();assert a.inputDialog==first;
+        first.negative.click(first,0);first.dismiss();a.offerTouchVisibility();
+        assert a.portPreferences.enabled&&a.saves==0&&!a.paused&&a.inputDialog==null;
+        a.gamepad.attached=false;a.updateControllerPrompt();assert a.inputDialog==null;
+        a.gamepad.attached=true;a.updateControllerPrompt();AlertDialog hide=a.inputDialog;
+        hide.positive.click(hide,1);hide.dismiss();assert !a.portPreferences.enabled&&a.controls.reloads==1&&a.saves==1;
+        a.gamepad.attached=false;a.updateControllerPrompt();AlertDialog show=a.inputDialog;
+        show.negative.click(show,0);show.dismiss();assert !a.portPreferences.enabled&&a.saves==1;
+        a.gamepad.attached=true;a.updateControllerPrompt();assert a.inputDialog==null;
+        a.gamepad.attached=false;a.updateControllerPrompt();show=a.inputDialog;
+        show.remember.checked=true;show.positive.click(show,1);show.dismiss();
+        assert a.portPreferences.enabled&&a.portPreferences.disabled&&a.saves==2&&a.controls.reloads==2;
+        a.gamepad.attached=true;a.updateControllerPrompt();assert a.inputDialog==null;
+        a.portPreferences.disabled=false;a.gamepad.attached=false;a.updateControllerPrompt();
+        a.gamepad.attached=true;a.updateControllerPrompt();assert a.inputDialog!=null;
         a.activityResumed=false;a.inputDialog.dismiss();assert a.paused;
-        System.out.println("PASS actual external input filtering and dialog: keyboard/mouse pair, independent inputs, pad detection, mismatch transitions, idempotent offer, accept/decline, background dismissal stays paused");
+        System.out.println("PASS controller prompt, keep visible/hidden, hide/show, opt out, lifecycle");
     }
 }
-'''.replace("/* DETECTION */", detection).replace("/* METHODS */", methods)
+'''.replace("/* METHODS */", methods)
         java = Path(os.environ.get("JAVA_HOME", "C:/Portable/jdk-24.0.1")) / "bin"
         with tempfile.TemporaryDirectory(prefix="bioshock-input-dialog-") as temporary:
             path = Path(temporary) / "InputDialogCheck.java"

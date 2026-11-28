@@ -1,4 +1,4 @@
-"""Stage BioShock's measured Mesa PanVK build from the verified shared ELF and a forward Git binary patch.
+"""Stage the shared Mesa PanVK driver and the opt-in JM-patched variant.
 
 Run python tools/build_panvk_runtime.py from a checkout beside the shared launcher. The native Android build
 invokes this step automatically. dependencies-panvk.json pins the shared and final ELF, notice, and both patches.
@@ -65,18 +65,23 @@ def main():
     outputs = []
     with tempfile.TemporaryDirectory(prefix=".stage-", dir=OUT) as tmp:
         stage = Path(tmp)
-        for name, digest in ((base, variant["sha256"]), (notice, files[notice]["sha256"])):
-            target = OUT / files[name]["target"]
-            if (not target.is_file() or (name == base and target.stat().st_size != variant["bytes"])
-                    or sha(target) != digest):
-                candidate = stage / target.name
+        entries = (
+            (base, files[base]["target"], files[base]["sha256"], shared["library"]["bytes"], None),
+            (base, variant["target"], variant["sha256"], variant["bytes"], variant["binary_patch"]),
+            (notice, files[notice]["target"], files[notice]["sha256"], (ROOT / notice).stat().st_size, None),
+        )
+        for name, target_name, digest, length, patch in entries:
+            target = OUT / target_name
+            if not target.is_file() or target.stat().st_size != length or sha(target) != digest:
+                # The binary patch names the input ELF, regardless of the installed variant name.
+                candidate = stage / Path(name).name
                 shutil.copyfile(ROOT / name, candidate)
-                if name == base:
+                if patch:
                     # Explicit work tree keeps Git inside this temporary directory even within a parent checkout.
                     subprocess.run(["git", "--git-dir=.git", "--work-tree=.", "apply", "--binary",
-                                    str(ROOT / variant["binary_patch"])], cwd=stage, check=True)
+                                    str(ROOT / patch)], cwd=stage, check=True)
                     check_driver(candidate)
-                if sha(candidate) != digest or (name == base and candidate.stat().st_size != variant["bytes"]):
+                if candidate.stat().st_size != length or sha(candidate) != digest:
                     raise ValueError("Staged PanVK file differs from its pin: " + target.name)
                 candidate.replace(target)
             outputs.append({"path": target.relative_to(ROOT).as_posix(), "sha256": digest,

@@ -25,7 +25,7 @@
 static char data_root[1024];
 static pthread_mutex_t save_path_lock = PTHREAD_MUTEX_INITIALIZER;
 typedef struct {
-    int fd, save_error, is_dir, std_stream, packed;
+    int fd, save_error, is_dir, std_stream, packed, save_kind, save_exclusive;
     uint32_t granted_access;
     char *host_path, *pending_save;
 } file_t;
@@ -92,6 +92,7 @@ static ssize_t fixture_write(int fd, const void *bytes, size_t count)
 #define fsync fixture_fsync
 #define rename fixture_rename
 #define write fixture_write
+#pragma GCC diagnostic ignored "-Wunused-function"
 #include "save-io-production.inc"
 #undef write
 
@@ -112,7 +113,7 @@ static char pending[2048];
 static void stage(const char *path, const char *parent)
 {
     uint32_t error;
-    assert(create_save_writer(path, parent, 0x40000000, &error) == 1);
+    assert(create_save_writer(path, parent, 0x40000000, 1, CREATE_ALWAYS_, &error) == 1);
     assert(error == 0 || error == ERROR_ALREADY_EXISTS_);
     assert(object.finish == save_finish);
     strcpy(pending, object.data->pending_save);
@@ -173,6 +174,38 @@ int main(int argc, char **argv)
             assert(result == 1 && access(pending, F_OK) < 0 && errno == ENOENT);
         }
     }
+    char working[2048], working_source[2048], working_target[2048];
+    assert(snprintf(working, sizeof working, "%s/staging", parent) > 0 && !mkdir(working, 0700));
+    assert(snprintf(working_source, sizeof working_source, "%s/mainSave.bsg", working) > 0);
+    assert(snprintf(working_target, sizeof working_target, "%s/Level_A.bsg", working) > 0);
+    assert(save_write_kind(working_target) == 3);
+    contents(working_source, "replace", 7);
+    contents(working_target, "original", 8);
+    uint32_t error;
+    assert(create_save_writer(working_target, working, 0x40000000, 3, OPEN_EXISTING_, &error) == 1 && !error);
+    guest_write("new", 3, 1);
+    equal_file(working_target, "original", 8);
+    assert(void_handle_close(1) == 1);
+    equal_file(working_target, "newginal", 8);
+    fail_sync = 1;
+    assert(!copy_file(working_source, working_target, 0));
+    equal_file(working_target, "newginal", 8);
+    fail_sync = 0;
+    assert(!copy_file(working_source, working_target, 1));
+    equal_file(working_target, "newginal", 8);
+    assert(copy_file(working_source, working_target, 0));
+    equal_file(working_target, "replace", 7);
+    /* The commits above kept every replaced copy in the trash. */
+    char trash[2048], command[4096];
+    assert(snprintf(trash, sizeof trash, "%s/.trash", parent) > 0);
+    DIR *kept = opendir(trash);
+    assert(kept);
+    int copies = 0;
+    struct dirent *copy;
+    while ((copy = readdir(kept))) copies += !strncmp(copy->d_name, "done-", 5);
+    closedir(kept);
+    assert(copies >= 1);
+    assert(snprintf(command, sizeof command, "rm -rf '%s'", trash) > 0 && !system(command));
     /* Colliding quarantine names must preserve both damaged files. */
     contents(target, "bad", 3);
     assert(save_skip_damaged(target) && access(target, F_OK) < 0);

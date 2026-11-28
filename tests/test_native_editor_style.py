@@ -104,15 +104,15 @@ class Canvas {java.util.ArrayList<Integer> skins=new java.util.ArrayList<>();jav
 }
 class SystemClock {static long uptimeMillis(){return 100;}}
 class PortPreferences {String language;String getString(String k,String fallback){assert k.equals("language");return language==null?fallback:language;}}
-class TouchLayout {static final int COUNT=8;}
+class TouchLayout {static final int INVENTORY=8,COUNT=9;}
 class Base {protected void onDraw(Canvas c){}}
 class android {static class util {static class Log {static void w(String a,String b,Exception e){}}}}
 public class NativeEditorStyleCheck extends Base {
     static final int TOOL_DONE=0,TOOL_RESET=1,TOOL_BUTTONS=2,TOOL_CANCEL=3,ACCENT=0xFFFFAE42;
     final Paint paint=new Paint();final Rect safe=new Rect();final float[][] tools=new float[4][];
     final Bitmap[] editorButtons=new Bitmap[3];Typeface editorFont;boolean editorStyleLoaded;
-    boolean layoutDirty=true,editing=true,playing=true,pieOpen;boolean[] shown={true,true,true,true,true,true,true,true};
-    int toolPressed=-1,drawnControls,drawnCaptions;long resetDeadline;float dp=1;Context context=new Context();PortPreferences p;
+    boolean layoutDirty=true,editing=true,playing=true,pieOpen;boolean[] shown={true,true,true,true,true,true,true,true,true};
+    int toolPressed=-1,drawnControls,drawnCaptions,drawnInventory;long resetDeadline;float dp=1;Context context=new Context();PortPreferences p;
     java.util.ArrayList<String> labels=new java.util.ArrayList<>();
     PortPreferences preferences(){return p;}Context getContext(){return context;}
     int getWidth(){return 1000;}float width(){return 1000;}
@@ -121,6 +121,7 @@ public class NativeEditorStyleCheck extends Base {
     void drawStick(Canvas c){}void drawPie(Canvas c){}void drawHint(Canvas c){}void drawVitals(Canvas c){}
     void drawControl(Canvas c,int control){++drawnControls;assert !editing||paint.getTypeface()==editorFont;}
     void drawEditorCaption(Canvas c,int control){++drawnCaptions;assert drawnControls>=8&&paint.getTypeface()==editorFont;}
+    void drawEditorInventory(Canvas c){++drawnInventory;assert paint.getTypeface()==editorFont;}
     void drawText(Canvas c,String s,float x,float y,float size,float max,int color){labels.add(s);assert paint.getTypeface()==editorFont;}
 ''' + methods + r'''
     public static void main(String[] ignored){
@@ -129,7 +130,7 @@ public class NativeEditorStyleCheck extends Base {
         assert v.text("Done","Готово").equals("Готово");v.p.language="INT";
         assert v.text("Done","Готово").equals("Done");v.p.language="RUS";
         Canvas c=new Canvas();Typeface original=v.paint.getTypeface();v.onDraw(c);
-        assert v.drawnControls==8&&v.drawnCaptions==8&&v.paint.getTypeface()==original&&v.editorFont!=null;
+        assert v.drawnControls==8&&v.drawnCaptions==8&&v.drawnInventory==1&&v.paint.getTypeface()==original&&v.editorFont!=null;
         assert v.context.assets.opened==3&&v.context.assets.closed==3;
         assert c.skins.equals(java.util.Arrays.asList(1,1,1,1)); // Original gold UP skin for every tool.
         assert v.labels.subList(0,4).equals(java.util.Arrays.asList("Готово","Сброс","Кнопки","Отмена"));
@@ -140,7 +141,7 @@ public class NativeEditorStyleCheck extends Base {
         v.toolPressed=TOOL_DONE;c.skins.clear();v.onDraw(c);assert c.skins.get(0)==3;
         v.toolPressed=-1;v.resetDeadline=200;c.skins.clear();v.onDraw(c);assert c.skins.get(1)==2;
         assert v.labels.contains("Сбросить?");v.toolPressed=TOOL_RESET;c.skins.clear();v.onDraw(c);assert c.skins.get(1)==3;
-        int captions=v.drawnCaptions;v.editing=false;v.pieOpen=false;v.onDraw(new Canvas());assert v.paint.getTypeface()==original&&v.context.assets.opened==3&&v.drawnCaptions==captions;
+        int captions=v.drawnCaptions,inventory=v.drawnInventory;v.editing=false;v.pieOpen=false;v.onDraw(new Canvas());assert v.paint.getTypeface()==original&&v.context.assets.opened==3&&v.drawnCaptions==captions&&v.drawnInventory==inventory;
         NativeEditorStyleCheck broken=new NativeEditorStyleCheck();broken.context.assets.broken=true;broken.loadEditorStyle();
         assert broken.editorButtons[0]==null&&broken.editorFont==null;broken.loadEditorStyle();assert broken.context.assets.opened==1;
         System.out.println("PASS production editor: original skin for all four tools, layout and hit targets, press and reset states, EN/RU labels, missing-assets fallback");
