@@ -13,6 +13,17 @@ from tools import update_manifest as manifest
 
 
 class UpdateManifestTest(unittest.TestCase):
+    def test_apksigner_certificate_formats(self):
+        digest = "a" * 64
+        badging = "package: name='org.example.game' versionCode='7' versionName='0.3.2-dev'\nsdkVersion:'26'\nnative-code: 'arm64-v8a'"
+        for prefix in ("Signer #1", "V3.0 Signer:", "V3.1 Signer:"):
+            with self.subTest(prefix=prefix), patch.object(manifest, "tool", side_effect=lambda _, name: name), \
+                 patch.object(manifest, "run", side_effect=[
+                     type("Result", (), {"returncode": 0, "stdout": badging})(),
+                     type("Result", (), {"returncode": 0, "stdout": prefix + " certificate SHA-256 digest: " + digest,
+                                         "stderr": ""})()]):
+                self.assertEqual(manifest.apk_facts(Path("game.apk"), Path("tools"))["signer"], digest)
+
     def test_generate_then_reuse_cached_facts(self):
         with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)
@@ -48,6 +59,14 @@ class UpdateManifestTest(unittest.TestCase):
                 read_apk.assert_called_once()
                 self.assertEqual(original, (update.read_bytes(), state.read_bytes()))
                 self.assertIn("42:" + digest, json.loads(state.read_bytes()))
+
+                # Retry old cache entries whose certificate was lost by an older parser.
+                cached = json.loads(state.read_bytes())
+                cached["42:" + digest]["signer"] = None
+                state.write_text(json.dumps(cached), encoding="utf-8")
+                manifest.main()
+                self.assertEqual(read_apk.call_count, 2)
+                self.assertEqual(json.loads(state.read_bytes())["42:" + digest]["signer"], facts["signer"])
 
                 # A changed release asset must not reuse stale facts or overwrite valid output.
                 asset["digest"] = "sha256:" + "0" * 64
