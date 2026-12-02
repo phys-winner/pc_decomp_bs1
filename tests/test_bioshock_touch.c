@@ -30,6 +30,8 @@ enum { TEST_SIZE=0x03000000, ENGINE=0x100000, CLIENT=0x110000, VIEWPORT=0x120000
        ROOT_VTABLE=0x1D0000, PLAYER_INPUT=0x1F1000 };
 static uint32_t next_class=0x200000, next_property=0x300000, next_name=0x400000, name_index;
 static int owned=1;
+static int pad_present;
+int void_input_pad_present(void) { return pad_present; }
 static int axis_calls,allocations,change_scene,fail_allocation;
 static float brightness_bounds[4] = {50, 5, 100, 10};
 static float settings_row = NAN, settings_page, settings_frame = 9, settings_section = 8;
@@ -255,6 +257,8 @@ int main(void)
     property(player_class,"PlayerInput",object_kind,1320,0);
     put(property(player_input_class,"SoftLockOn",bool_kind,228,0)+148,2);
     put(property(player_input_class,"StickyTargetOn",bool_kind,228,0)+148,4);
+    put(property(player_input_class,"AutoAim",bool_kind,144,0)+148,1);
+    put(PLAYER_INPUT+144,3);
     put(PLAYER_INPUT+44,player_input_class);put(PLAYER_INPUT+228,10);put(PLAYER+1320,PLAYER_INPUT);
     property(pawn_class,"Controller",object_kind,1000,0);
     property(gui_class,"PlayingMovies",array_kind,280,0);
@@ -277,6 +281,32 @@ int main(void)
     assert(MEM32(PLAYER_INPUT+228)==14 && void_bioshock_touch_aim_active());
     void_bioshock_touch_aim(0);read_context(out);
     assert(MEM32(PLAYER_INPUT+228)==8 && !void_bioshock_touch_aim_active());
+    /* Default pad assist leaves the original game bits untouched. */
+    pad_present=1;read_context(out);
+    assert(MEM32(PLAYER_INPUT+228)==10 && MEM32(PLAYER_INPUT+144)==3);
+    void_bioshock_pad_aim(0);read_context(out);
+    assert(MEM32(PLAYER_INPUT+228)==8 && MEM32(PLAYER_INPUT+144)==2);
+    /* The game can re-enable flags: the gate runs every poll. */
+    put(PLAYER_INPUT+228,14);put(PLAYER_INPUT+144,3);read_context(out);
+    assert(MEM32(PLAYER_INPUT+228)==8 && MEM32(PLAYER_INPUT+144)==2);
+    void_bioshock_pad_aim(1);read_context(out);
+    assert(MEM32(PLAYER_INPUT+228)==10 && MEM32(PLAYER_INPUT+144)==3);
+    void_bioshock_pad_aim(0);read_context(out);
+    pad_present=0;void_bioshock_touch_aim(1);read_context(out);
+    assert(MEM32(PLAYER_INPUT+228)==14 && MEM32(PLAYER_INPUT+144)==3);
+    /* Disconnect restores before touch captures, and touch keeps its own setting. */
+    touch_apply_aim(0);
+    assert(MEM32(PLAYER_INPUT+228)==10);
+    void_bioshock_touch_aim(0);read_context(out);
+    assert(MEM32(PLAYER_INPUT+228)==8 && MEM32(PLAYER_INPUT+144)==3);
+    pad_present=1;read_context(out);touch_apply_aim(0);
+    assert(MEM32(PLAYER_INPUT+228)==10 && MEM32(PLAYER_INPUT+144)==3);
+    /* Unrelated shared bits changed during suppression survive restoration. */
+    read_context(out);put(PLAYER_INPUT+228,24);put(PLAYER_INPUT+144,6);
+    void_bioshock_pad_aim(1);read_context(out);
+    assert(MEM32(PLAYER_INPUT+228)==26 && MEM32(PLAYER_INPUT+144)==7);
+    put(PLAYER_INPUT+228,10);put(PLAYER_INPUT+144,3);
+    pad_present=0;read_context(out);
     uint32_t details[2];
     put(HUD+268,SCENE);read_context(out);
     put(PLAYER+1900,0x1F0000);

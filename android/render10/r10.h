@@ -400,7 +400,10 @@ typedef struct r10_backend {
     /* A static buffer's whole current content from a home the CPU can read (r->desc.width bytes); 0 when the
      * backend cannot (then its shadow is never released). NULL: not supported. */
     int (*buffer_read)(r10_device *d, r10_resource *r, void *out);
+    int (*warm_progress)(uint32_t *done, uint32_t *total);
 } r10_backend;
+
+int r10_shader_warm_progress(uint32_t *done, uint32_t *total);
 
 /* ------------------------------------------------------------------ converted texture pack (r10_pack.c) */
 enum { R10_PACK_ETC2 = 1, R10_PACK_ASTC = 2 };   /* the families of android/texconv/tvtx.h (TVTX_ETC2, TVTX_ASTC) */

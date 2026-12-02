@@ -238,8 +238,8 @@
         "ru": "PanVK: линейные буферы окна"
       },
       "hint": {
-        "en": "Uses linear window buffers for PanVK to work around a blank or corrupted picture on some Mali devices. Restart the game after changing this setting. May reduce performance. Applies to bundled and imported PanVK drivers.",
-        "ru": "Использует линейные буферы окна PanVK для обхода пустого или повреждённого изображения на некоторых устройствах Mali. После изменения перезапустите игру. Может снизить производительность. Действует для встроенного и импортированного PanVK."
+        "en": "Mali-G615 currently requires linear window buffers. PanVK forces that mode for Mali-G615 MC2 and PanVK-G615 MC2. On other GPUs this chooses linear window buffers to work around a blank or corrupted picture. Restart the game after changing this setting. May reduce performance. Applies to bundled and imported PanVK drivers.",
+        "ru": "Mali-G615 сейчас требует линейные буферы окна. PanVK включает этот режим для Mali-G615 MC2 и PanVK-G615 MC2. На других GPU настройка выбирает линейные буферы, чтобы обойти пустое или повреждённое изображение. После изменения перезапустите игру. Может снизить производительность. Действует для встроенного и импортированного PanVK."
       }
     },
     {
@@ -266,8 +266,8 @@
         "ru": "PanVK: оптимизация статических индексов"
       },
       "hint": {
-        "en": "If the game crashes, reports DEVICE_LOST, or shows corrupted geometry, turn this off and restart the game.",
-        "ru": "При вылетах, ошибке DEVICE_LOST или искажениях геометрии выключите эту настройку и перезапустите игру."
+        "en": "Measured on the supported Mali-G76 MC4 path. The saved choice is used there and ignored on other PanVK GPUs until that GPU is verified. If the game crashes, reports DEVICE_LOST, or shows corrupted geometry, turn this off and restart the game.",
+        "ru": "Измерено для поддерживаемого Mali-G76 MC4. Сохранённый выбор действует там и игнорируется на других GPU PanVK, пока они не проверены. При вылетах, ошибке DEVICE_LOST или искажениях геометрии выключите эту настройку и перезапустите игру."
       }
     },
     {
@@ -280,8 +280,8 @@
         "ru": "PanVK: пакетные запросы видимости"
       },
       "hint": {
-        "en": "If the game crashes, hangs, or reports DEVICE_LOST, turn this off and restart the game.",
-        "ru": "При вылетах, зависаниях или ошибке DEVICE_LOST выключите эту настройку и перезапустите игру."
+        "en": "Measured on the supported Mali-G76 MC4 path. The saved choice is used there and ignored on other PanVK GPUs until that GPU is verified. If the game crashes, hangs, or reports DEVICE_LOST, turn this off and restart the game.",
+        "ru": "Измерено для поддерживаемого Mali-G76 MC4. Сохранённый выбор действует там и игнорируется на других GPU PanVK, пока они не проверены. При вылетах, зависаниях или ошибке DEVICE_LOST выключите эту настройку и перезапустите игру."
       }
     },
     {
@@ -294,8 +294,8 @@
         "ru": "PanVK: отложенная очистка буферов"
       },
       "hint": {
-        "en": "If the game crashes, reports DEVICE_LOST, or shows rendering artifacts, turn this off and restart the game.",
-        "ru": "При вылетах, ошибке DEVICE_LOST или артефактах изображения выключите эту настройку и перезапустите игру."
+        "en": "Measured on the supported Mali-G76 MC4 path. The saved choice is used there and ignored on other PanVK GPUs until that GPU is verified. If the game crashes, reports DEVICE_LOST, or shows rendering artifacts, turn this off and restart the game.",
+        "ru": "Измерено для поддерживаемого Mali-G76 MC4. Сохранённый выбор действует там и игнорируется на других GPU PanVK, пока они не проверены. При вылетах, ошибке DEVICE_LOST или артефактах изображения выключите эту настройку и перезапустите игру."
       }
     },
     {
@@ -308,8 +308,8 @@
         "ru": "PanVK: раннее чтение результатов видимости"
       },
       "hint": {
-        "en": "If the game hangs, reports DEVICE_LOST, or objects flicker, turn this off and restart the game.",
-        "ru": "При зависаниях, ошибке DEVICE_LOST или мерцании объектов выключите эту настройку и перезапустите игру."
+        "en": "Measured on the supported Mali-G76 MC4 path. The saved choice is used there and ignored on other PanVK GPUs until that GPU is verified. If the game hangs, reports DEVICE_LOST, or objects flicker, turn this off and restart the game.",
+        "ru": "Измерено для поддерживаемого Mali-G76 MC4. Сохранённый выбор действует там и игнорируется на других GPU PanVK, пока они не проверены. При зависаниях, ошибке DEVICE_LOST или мерцании объектов выключите эту настройку и перезапустите игру."
       }
     },
     {

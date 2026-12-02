@@ -27,7 +27,7 @@ public final class GameWatchActivity extends Activity {
     /** Only the game: the extras of this exported activity never choose what it starts. */
     private static final String GAME = "org.bioshock.port.GameActivity";
     private long started;
-    private boolean returned, shown;
+    private boolean returned, shown, late;
     private String renderer;
     private int exitCode;
 
@@ -46,6 +46,7 @@ public final class GameWatchActivity extends Activity {
             returned = state.getBoolean("returned");
             exitCode = state.getInt("exitCode");
             renderer = state.getString("renderer");
+            late = state.getBoolean("late");
             return;
         }
         try {
@@ -55,7 +56,9 @@ public final class GameWatchActivity extends Activity {
             if (!previous[0].isEmpty()) {
                 started = Long.parseLong(previous[0]);
                 renderer = previous.length > 1 && !previous[1].isEmpty() ? previous[1] : null;
+                late = true;
                 if (report()) return;
+                late = false;
             }
         } catch (IOException | NumberFormatException error) {
             android.util.Log.e("BioShock", "crash monitor storage", error);
@@ -67,12 +70,14 @@ public final class GameWatchActivity extends Activity {
         Intent game = new Intent().setClassName(this, GAME);
         if (getIntent().getExtras() != null) game.putExtras(getIntent().getExtras());
         game.putExtra(CrashReport.EXTRA_WATCHED, true);
+        game.putExtra(CrashReport.EXTRA_STARTED, started);
         startActivityForResult(game, 1);
     }
 
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
         state.putLong("started", started);
+        state.putBoolean("late", late);
         state.putBoolean("returned", returned);
         state.putInt("exitCode", exitCode);
         state.putString("renderer", renderer);
@@ -103,28 +108,34 @@ public final class GameWatchActivity extends Activity {
         if (Build.VERSION.SDK_INT < 30) return null;
         ActivityManager manager = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
         if (manager == null) return null;
-        for (ApplicationExitInfo info : manager.getHistoricalProcessExitReasons(getPackageName(), 0, 16))
-            if (getPackageName().equals(info.getProcessName()) && info.getTimestamp() >= started) return info;
-        return null;
+        return sessionExit(manager.getHistoricalProcessExitReasons(getPackageName(), 0, 64),
+            getPackageName(), started, CrashReport.nextGameStart(this, started));
+    }
+
+    /** The earliest game exit in [watch start, next game start) belongs to this process,
+     * irrespective of Android's newest-first order. Watcher/launcher exits are excluded. */
+    static ApplicationExitInfo sessionExit(java.util.List<ApplicationExitInfo> exits, String process, long start, long next) {
+        ApplicationExitInfo selected = null;
+        for (ApplicationExitInfo info : exits)
+            if (process.equals(info.getProcessName()) && info.getTimestamp() >= start && info.getTimestamp() < next
+                    && (selected == null || info.getTimestamp() < selected.getTimestamp())) selected = info;
+        return selected;
     }
 
     private boolean quiet(ApplicationExitInfo info, String logReason) {
-        if (logReason != null || exitCode != 0) return false;
-        if (CrashReport.plannedStop(this, started) != null) return true;
-        if (info == null) return false;
-        int reason = info.getReason();
-        return reason == ApplicationExitInfo.REASON_USER_REQUESTED
-            || reason == ApplicationExitInfo.REASON_USER_STOPPED
-            || reason == ApplicationExitInfo.REASON_PACKAGE_UPDATED
-            || reason == ApplicationExitInfo.REASON_PACKAGE_STATE_CHANGE
-            || (reason == ApplicationExitInfo.REASON_EXIT_SELF && info.getStatus() == 0);
+        if (logReason == null && exitCode == 0 && CrashReport.plannedStop(this, started) != null
+                && new File(getFilesDir(), "crash-planned-stop.txt").lastModified() < CrashReport.nextGameStart(this, started)) return true;
+        return CrashReport.quietExit(logReason, exitCode,
+            info == null ? -1 : info.getReason(),
+            info == null ? 0 : info.getStatus(),
+            info == null ? null : info.getDescription());
     }
 
     private boolean report() {
         if (shown) return true;
         try {
             boolean ru = russian();
-            File log = CrashReport.sessionLog(this, started);
+            File log = CrashReport.sessionLog(this, started, true);
             String logText = "";
             if (log != null) {
                 try { logText = CrashReport.tail(log, 65536); }
@@ -144,6 +155,10 @@ public final class GameWatchActivity extends Activity {
                     ? " (" + CrashReport.shorten(info.getDescription().trim(), 80) + ")" : "");
             StringBuilder text = new StringBuilder("BioShock crash report\nTime: ")
                 .append(java.time.OffsetDateTime.now().withNano(0));
+            String times = CrashReport.sessionTimes(started, info == null ? 0 : info.getTimestamp(), late, ru);
+            text.append("\n").append(times);
+            if (log == null) text.append("\n").append(say("Session log was replaced by a later session or was not recorded.",
+                "Журнал сеанса заменён более поздним сеансом или не был записан."));
             try {
                 android.content.pm.PackageInfo app = getPackageManager().getPackageInfo(getPackageName(), 0);
                 text.append("\nVersion: ").append(app.versionName).append(" (")
@@ -163,7 +178,7 @@ public final class GameWatchActivity extends Activity {
             catch (IOException error) { facts = log + ": " + error; }
             if (!facts.isEmpty()) text.append("\n\n--- Session ---\n").append(facts);
             text.append("\n\n");
-            String visibleSummary = CrashReport.shorten(reason, 600) + exitDetails;
+            String visibleSummary = CrashReport.shorten(reason, 600) + exitDetails + "\n" + times;
             StringBuilder clipboard = new StringBuilder(text.toString()).append(reason).append(exitDetails);
             text.append(reason).append(exitDetails);
             if (info != null && (info.getPss() > 0 || info.getRss() > 0)) {

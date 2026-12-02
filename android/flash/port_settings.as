@@ -8,14 +8,18 @@ function PortSectionKeys(Page)
    if(Page == 3) return ["graphicsSettings","controlSettings","inputSettings","gameSettings"];
    if(Page == 5) return ["physicsRate","cutsceneFps","fixScrounger","mouseRaw","cheats"];
    if(Page == 6) return ["touchStickDeadZone","touchStickVisibility","touchStaticStick"];
-   if(Page == 4) return ["touchScheme","touchWeaponBar","touchPrompts","touchUse","iosUiScale","haptic","hapticStrength","touchAimAssist","reloadDoubleTap","reloadRadial"];
-   return ["touchSensitivity","touchAcceleration","touchInvertY","touchGyro","touchGyroSensitivity","touchVitals",
+   if(Page == 4) return ["touchScheme","touchWeaponBar","touchPrompts","touchUse","iosUiScale","haptic","hapticStrength","touchAimAssist","reloadDoubleTap","reloadRadial","touchVitals","padAimAssist"];
+   return ["touchSensitivity","touchAcceleration","touchInvertY","touchGyro","touchGyroSensitivity","touchFireLook",
       "touchScale","touchOpacity","touchLeftHanded","touchMore","editLayout","resetLayout"];
 }
 function PortSectionSplit(Page)
 {
    // Rows before the split fill the left column; the rest the right one.
-   return Page == 2 ? 6 : (Page == 1 || Page == 4 ? 4 : 0);
+   // Page 4 has twelve rows: six per column end above the status line.
+   if(Page == 2) return 6;
+   if(Page == 1) return 4;
+   if(Page == 4) return 6;
+   return 0;
 }
 function PortChoices(Key)
 {
@@ -23,7 +27,7 @@ function PortChoices(Key)
    if(Key == "touchStaticStick" || Key == "touchWeaponBar" || Key == "reloadDoubleTap" || Key == "reloadRadial") return ["0","1"];
    if(Key == "renderer") return ["vulkan","vulkan-turnip","vulkan-panvk","gles"];
    if(Key == "fpsLimit") return _root.PortFpsChoices;
-   if(Key == "mobileShaders" || Key == "hdr" || Key == "touchAcceleration" || Key == "touchInvertY" || Key == "touchLeftHanded" || Key == "touchMore" || Key == "touchVitals" || Key == "touchEnabled" || Key == "touchUse" || Key == "touchPrompts" || Key == "cutsceneFps" || Key == "fixScrounger" || Key == "mouseRaw" || Key == "haptic" || Key == "touchAimAssist") return ["0","1"];
+   if(Key == "mobileShaders" || Key == "hdr" || Key == "touchAcceleration" || Key == "touchFireLook" || Key == "touchInvertY" || Key == "touchLeftHanded" || Key == "touchMore" || Key == "touchVitals" || Key == "touchEnabled" || Key == "touchUse" || Key == "touchPrompts" || Key == "cutsceneFps" || Key == "fixScrounger" || Key == "mouseRaw" || Key == "haptic" || Key == "touchAimAssist" || Key == "padAimAssist") return ["0","1"];
    if(Key == "touchScheme") return ["0","1","2","3"];
    if(Key == "touchGyro") return ["0","1","2","3","4"];
    if(Key == "renderScale") return _root.PortRenderScales ? _root.PortRenderScales : ["50","60","70","80","90","100"];
@@ -65,6 +69,7 @@ function PortCaption(Key)
    if(Key == "uiScale") return _root.PortText("Interface scale: ","Масштаб интерфейса: ") + _root.PortPercent(Value);
    if(Key == "touchSensitivity") return _root.PortText("Sensitivity: ","Чувствительность: ") + Value;
    if(Key == "touchAcceleration") return _root.PortText("Look acceleration: ","Ускорение обзора: ") + _root.PortBoolean(Value);
+   if(Key == "touchFireLook") return _root.PortText("Look with Fire: ","Обзор кнопкой огня: ") + _root.PortBoolean(Value);
    if(Key == "controlSettings") return _root.PortText("Touch controls...","Сенсорное управление...");
    if(Key == "graphicsSettings") return _root.PortText("Graphics settings...","Настройки графики...");
    if(Key == "inputSettings") return _root.PortText("Input and prompts...","Ввод и подсказки...");
@@ -90,6 +95,7 @@ function PortCaption(Key)
    }
    if(Key == "iosUiScale") return _root.PortText("iOS interface scale: ","Масштаб интерфейса iOS: ") + _root.PortPercent(Value);
    if(Key == "haptic") return _root.PortText("Vibration: ","Вибрация: ") + _root.PortBoolean(Value);
+   if(Key == "padAimAssist") return _root.PortText("Gamepad aim assist: ","Помощь прицела (геймпад): ") + _root.PortBoolean(Value);
    if(Key == "touchAimAssist") return _root.PortText("Touch aim assist: ","Помощь в прицеливании: ") + _root.PortBoolean(Value);
    if(Key == "touchVitals" || Key == "touchEnabled" || Key == "touchUse" || Key == "touchPrompts") return _root.PortText("Health gauge: ","Шкала здоровья: ") + _root.PortBoolean(Value);
    if(Key == "editLayout") return _root.PortText("Configure buttons...","Настроить кнопки...");

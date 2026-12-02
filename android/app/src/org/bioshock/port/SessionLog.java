@@ -74,7 +74,7 @@ final class SessionLog {
             version = info.versionName + " (" + (Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode) + ")";
         } catch (Exception ignored) {}
         String soc = Build.VERSION.SDK_INT >= 31 ? Build.SOC_MANUFACTURER + " " + Build.SOC_MODEL : Build.HARDWARE;
-        return "[session] BioShock " + version + " started " + time(System.currentTimeMillis()) + " on "
+        return "[session] BioShock " + version + " started " + new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.ROOT).format(new Date()) + " on "
             + Build.MANUFACTURER + " " + Build.MODEL + " (" + Build.DEVICE + "), Android " + Build.VERSION.RELEASE
             + " (SDK " + Build.VERSION.SDK_INT + "), " + soc + ", " + Build.SUPPORTED_ABIS[0] + "\n";
     }

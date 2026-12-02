@@ -91,8 +91,8 @@ PFN_vkGetInstanceProcAddr r10_vk_loader(char *error, size_t size, uint32_t *panv
             source = "launcher";
         const char *linear = getenv("MESA_GRALLOC_LINEAR");
         linear = linear && !strcmp(linear, "0") ? "0" : "1";
-        if (setenv("MESA_GRALLOC_LINEAR", linear, 1) ||
-            setenv("R10_PANVK_DEFER_OCCLUSION", (*panvk_options & PANVK_QUERY_BATCHES) ? "1" : "0", 1)) {
+        /* R10_PANVK_DEFER_OCCLUSION follows the effective mask once the GPU id is known, before vkCreateDevice. */
+        if (setenv("MESA_GRALLOC_LINEAR", linear, 1)) {
             snprintf(error, size, "cannot configure PanVK: %s", strerror(errno));
             return NULL;
         }
@@ -101,7 +101,7 @@ PFN_vkGetInstanceProcAddr r10_vk_loader(char *error, size_t size, uint32_t *panv
             reported = 1;
             const char *variant = custom ? "imported" : use_jm ? "jm-patched" : "legacy";
             const char *basename = custom ? strrchr(custom, '/') + 1 : name;
-            R10_LOG("Vulkan: PanVK ICD %s (%s) opts 0x%x (source %s), linear window buffers %s",
+            R10_LOG("Vulkan: PanVK ICD %s (%s) requested opts 0x%x (source %s), linear window buffers %s",
                     variant, basename, *panvk_options, source, linear);
         }
     }

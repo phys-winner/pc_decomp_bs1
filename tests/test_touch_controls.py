@@ -110,7 +110,7 @@ class PortPreferences{int bits;void put(String key,int value){assert key.equals(
 public class GameplayHintCheck extends Base{
     static final int HINT_LOOK=1,HINT_WEAPON=128,HINT_ACTIONS=256,HINT_VITALS=1024,HINT_AMMO=2048,TOOL_DONE=0,TOOL_RESET=1,TOOL_BUTTONS=2;
     static final int CONTEXT_CINEMATIC=1<<12,CONTEXT_VITALS=1<<13,HANDS_PLASMID=1<<18,HANDS_HOLDING=1<<16;
-    boolean vitalsControl=true,touchEnabled=true,touchPrompts=true,reloadRadial;void drawVitals(Canvas c){}
+    boolean vitalsControl=true,touchEnabled=true,touchPrompts=true,reloadRadial,fireLook=true;void drawVitals(Canvas c){}
     int vehicleFlags,weaponSlots;final Runnable hintCheck=()->{};
     void postDelayed(Runnable job,long delay){assert job==hintCheck&&delay>0;}
     boolean handsAllow(int control){return control==TouchLayout.WEAPON;}
@@ -159,7 +159,9 @@ public class GameplayHintCheck extends Base{
     }
 }
 '''.replace("/* PRODUCTION METHODS */", methods)
-        out = ROOT / "build/probes/gameplay-hint-visibility"
+        scratch = tempfile.TemporaryDirectory(prefix="gameplay-hint-visibility-")
+        self.addCleanup(scratch.cleanup)
+        out = Path(scratch.name)
         out.mkdir(parents=True, exist_ok=True)
         path = out / "GameplayHintCheck.java"
         path.write_text(program, encoding="utf-8")
@@ -198,14 +200,24 @@ public class GyroContextCheck {
         v.pieOpen=true;v.updateGyro();assert !v.gyroActive;v.pieOpen=false;
         v.playing=false;v.updateGyro();assert !v.gyroActive;v.playing=true;
         v.focused=false;v.updateGyro();assert !v.gyroActive;v.focused=true;
-        v.shown=false;v.updateGyro();assert !v.gyroActive;v.shown=true;
+        // Hidden touch overlay (controller connected): Always keeps listening.
+        v.shown=false;v.touchEnabled=false;v.updateGyro();assert v.gyroActive&&v.gyroListening;
+        v.gyroMode=1;v.updateGyro();assert !v.gyroActive&&!v.gyroListening;
+        v.vehicleFlags=CONTEXT_FIRING;v.updateGyro();assert v.gyroActive; // physical trigger, no touch FIRE
+        v.vehicleFlags=0;v.updateGyro();assert !v.gyroActive;
         v.gyroMode=3;v.updateGyro();assert !v.gyroActive;
         v.vehicleFlags=CONTEXT_AIMING;v.updateGyro();assert v.gyroActive;
         v.gyroMode=4;v.vehicleFlags=0;v.updateGyro();assert !v.gyroActive;
         v.input.down(2,0,0,TouchInput.FIRE,TouchInput.PASSIVE,0);v.updateGyro();assert v.gyroActive;
-        v.input.cancel();v.vehicleFlags=CONTEXT_AIMING;v.updateGyro();assert v.gyroActive;
-        v.gyroMode=0;v.updateGyro();assert !v.gyroActive;
-        System.out.println("PASS production gyro: while-firing follows FIRE, weapon/plasmid switch is neutral, always/off and menu/editor/focus/visibility gates");
+        v.input.cancel();v.updateGyro();assert !v.gyroActive;
+        v.vehicleFlags=CONTEXT_FIRING;v.updateGyro();assert v.gyroActive;
+        v.vehicleFlags=CONTEXT_AIMING;v.updateGyro();assert v.gyroActive;
+        v.vehicleFlags=CONTEXT_CINEMATIC|CONTEXT_AIMING;v.updateGyro();assert !v.gyroActive&&!v.gyroListening;
+        v.vehicleFlags=CONTEXT_FIRING;v.playing=false;v.updateGyro();assert !v.gyroActive;v.playing=true;
+        v.focused=false;v.updateGyro();assert !v.gyroActive;v.focused=true;v.updateGyro();assert v.gyroActive;
+        v.editing=true;v.updateGyro();assert !v.gyroActive;v.editing=false;
+        v.gyroMode=0;v.vehicleFlags=CONTEXT_FIRING|CONTEXT_AIMING;v.shown=true;v.touchEnabled=true;v.updateGyro();assert !v.gyroActive;
+        System.out.println("PASS production gyro: hidden overlay keeps Always and controller fire/aim; focus, pause, cinematic and off still stop");
     }
 }
 '''
@@ -1238,6 +1250,47 @@ final class TouchCheck {
         for(int button:new int[]{TouchInput.JUMP,TouchInput.DUCK}){
             t.down(1,0,0,button,false);t.move(1,4,0);close(c.dx,8);t.cancel();
         }
+        // Default: Fire drag rotates, including the sample delivered on UP.
+        t.fireLook(true);c.totalX=0;c.totalY=0;
+        assert t.down(1,0,0,TouchInput.FIRE,TouchInput.BUTTON,0)&&t.looking();
+        t.move(1,4,1,10);close(c.dx,8);close(c.dy,2);
+        t.up(1,6,1,20);close(c.totalX,12);close(c.totalY,2);assert c.held==0;
+        // Off: Fire holds FIRE and emits no look while held or on UP. Another finger still looks.
+        t.fireLook(false);c.totalX=0;c.totalY=0;
+        assert t.down(1,0,0,TouchInput.FIRE,TouchInput.BUTTON,0)&&!t.looking()&&c.held==TouchInput.FIRE;
+        t.move(1,10,4,10);close(c.totalX,0);close(c.totalY,0);
+        t.up(1,30,12,20);close(c.totalX,0);close(c.totalY,0);assert c.held==0;
+        assert t.down(1,0,0,TouchInput.FIRE,TouchInput.BUTTON,0);
+        assert t.down(2,0,0,0,TouchInput.LOOK,0)&&t.looking();
+        t.move(2,8,0,10);close(c.dx,16);
+        float looked=c.totalX;
+        t.move(1,20,10,10);close(c.totalX,looked);
+        t.up(1,40,10,20);close(c.totalX,looked);assert (c.held&TouchInput.FIRE)==0;
+        t.move(2,12,0,30);close(c.totalX,looked+8);
+        t.relativeLook(4,6);close(c.dx,4);close(c.dy,6);t.cancel();
+        for(int button:new int[]{TouchInput.ALT,TouchInput.JUMP,TouchInput.DUCK}){
+            t.down(1,0,0,button,TouchInput.BUTTON,0);t.move(1,3,0,10);close(c.dx,6);t.cancel();
+        }
+        // Second Fire still moves when the stick is free, and does not fall back to look when it is not.
+        c.totalX=0;
+        assert t.down(1,100,100,TouchInput.FIRE,TouchInput.MOVEMENT,0)&&t.moving()&&!t.looking();
+        t.move(1,140,100,10);assert Math.abs(c.x)>.2f;close(c.totalX,0);t.cancel();
+        assert t.down(1,100,100,0,TouchInput.MOVEMENT,0)&&t.moving();
+        float busy=c.totalX;
+        assert t.down(2,50,50,TouchInput.FIRE,TouchInput.MOVEMENT,0)&&!t.looking()&&(c.held&TouchInput.FIRE)!=0;
+        t.move(2,80,50,10);t.up(2,90,70,20);close(c.totalX,busy);assert t.moving()&&(c.held&TouchInput.FIRE)==0;
+        // Several Fire holders and cancel stay on FIRE with no deltas.
+        assert t.down(3,0,0,TouchInput.FIRE,TouchInput.BUTTON,0);
+        assert t.down(4,0,0,TouchInput.FIRE,TouchInput.BUTTON,0)&&c.held==TouchInput.FIRE&&!t.looking();
+        busy=c.totalX;t.move(3,5,0,10);t.move(4,9,0,10);close(c.totalX,busy);
+        t.up(3,5,0,20);assert c.held==TouchInput.FIRE;
+        t.cancel();assert c.held==0&&!t.looking()&&!t.moving();
+        // Turning the option back on applies to the next contact. A contact already down does not start looking.
+        t.fireLook(false);
+        assert t.down(1,0,0,TouchInput.FIRE,TouchInput.BUTTON,0);
+        t.fireLook(true);busy=c.totalX;t.move(1,10,0,10);t.up(1,20,0,20);close(c.totalX,busy);assert c.held==0;
+        c.totalX=0;assert t.down(1,0,0,TouchInput.FIRE,TouchInput.BUTTON,0)&&t.looking();
+        t.move(1,5,0,10);close(c.dx,10);t.cancel();
         System.out.println("PASS stable IDs, radial dead zone/diagonal normalization, independent move/fire/look, every aiming contact including Jump/Duck, duplicate holders, final-UP sample, cancel/repeated-UP, ALT sensitivity/invert, relative sensor deltas, invalid packets, 10-pointer bound, fast pulse edges, finite configuration");
         System.out.println("PASS second stick finger looks, passive holds, weapon picker shoulder/direction/neutral release, 28-bit actions, speed-based look acceleration independent of sample batching");
     }

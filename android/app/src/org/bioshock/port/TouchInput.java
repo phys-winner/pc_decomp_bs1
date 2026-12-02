@@ -50,7 +50,7 @@ final class TouchInput {
     private boolean fixedStick, fixedLookZone;
     private long lastWeaponStep;
     private boolean steppedWeapon;
-    private boolean invertY, acceleration = true;
+    private boolean invertY, acceleration = true, fireLook = true;
 
     TouchInput(Sink sink) { this.sink = sink; clear(); }
 
@@ -63,6 +63,8 @@ final class TouchInput {
     }
     void density(float value) { density = Math.max(.5f, Math.min(8, finite(value, 1))); }
     void acceleration(boolean enabled) { acceleration = enabled; }
+    /** When false, a lone Fire contact still holds FIRE and contributes no look, including its UP sample. */
+    void fireLook(boolean enabled) { fireLook = enabled; }
     boolean allowWeaponStep(long nanos) {
         if (steppedWeapon && nanos - lastWeaponStep < 150_000_000L) return false;
         lastWeaponStep = nanos;
@@ -114,8 +116,11 @@ final class TouchInput {
             boolean near = Math.hypot(px - fixedX, py - fixedY) <= movementRadius * 1.5f;
             role = near ? MOVEMENT : action == 0 ? LOOK : BUTTON;
         }
-        // The stick zone holds one stick; a second finger there turns the camera.
-        if (role == MOVEMENT && movement >= 0) role = LOOK;
+        // The stick holds one finger. A second one there looks, except lone Fire with view-drag off:
+        // that contact keeps FIRE and must not become a look drag (its UP sample included).
+        boolean loneFire = Integer.bitCount(action) == 1 && (action & FIRE) != 0;
+        if (role == MOVEMENT && movement >= 0)
+            role = !fireLook && loneFire ? BUTTON : LOOK;
         ids[slot] = id; actions[slot] = action; roles[slot] = role; x[slot] = px; y[slot] = py;
         times[slot] = time; speed[slot] = untimed[slot] = 0;
         if (role == MOVEMENT) {
@@ -125,7 +130,9 @@ final class TouchInput {
             sampleMovement(px, py);
         }
         // Each aiming contact owns its delta, so a held trigger never blocks the other thumb.
-        looks[slot] = role == LOOK || (role == BUTTON && Integer.bitCount(action) == 1 && (action & LOOK_BUTTONS) != 0);
+        int lookMask = fireLook ? LOOK_BUTTONS : (LOOK_BUTTONS & ~FIRE);
+        looks[slot] = (fireLook || !loneFire) && (role == LOOK ||
+            (role == BUTTON && Integer.bitCount(action) == 1 && (action & lookMask) != 0));
         send(0, 0);
         return true;
     }

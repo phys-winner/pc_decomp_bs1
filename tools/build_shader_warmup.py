@@ -1,4 +1,10 @@
-"""Pack pipeline recipes from a Vulkan capture and shader pairs from GLES draw traces."""
+"""Pack pipeline recipes from a Vulkan capture and shader pairs from GLES draw traces.
+
+--merge-seed adds real coverage to an existing v1/v2 seed. GLES logs and Vulkan
+r10-pipelines.raw captures merge independently; a combined invocation applies
+Vulkan recipes first, then GLES pairs. Neither path rebuilds the other table or
+the retained-recipe tail.
+"""
 
 import argparse
 from collections import Counter
@@ -16,21 +22,42 @@ DRAW = re.compile(rb"TRACE draw \d+: vs ([\da-f]{16}) ps ([\da-f]{16})")
 GLES_FIRST_USE = re.compile(rb"GLES first use frame (\d+): vs ([\da-f]{16}) ps ([\da-f]{16})")
 
 
-def build(captures: list[tuple[bytes, int]], traces: list[bytes], gles_captures: list[tuple[bytes, int]],
-          limit: int = LIMIT, common_first: bool = False) -> bytes:
+def _raw_records(capture: bytes) -> list[tuple[int, bytes]]:
+    """r10-pipelines.raw: uint64 frame, then one warm_pipeline (RECIPE_SIZE bytes)."""
     stride = 8 + RECIPE_SIZE
+    if not capture or len(capture) % stride:
+        raise ValueError("Expected complete records from r10-pipelines.raw")
+    return [(struct.unpack_from("<Q", capture, at)[0], capture[at + 8:at + stride])
+            for at in range(0, len(capture), stride)]
+
+
+def _split_gameplay(captures: list[tuple[bytes, int]]) -> tuple[list[bytes], list[bytes]]:
+    """Gameplay recipes ordered by the compiling frame's burst size, then loading recipes."""
     gameplay = []
     loading = []
     for capture, loaded_frame in captures:
-        if not capture or len(capture) % stride:
-            raise ValueError("Expected complete records from r10-pipelines.raw")
-        records = [(struct.unpack_from("<Q", capture, at)[0], capture[at + 8:at + stride])
-                   for at in range(0, len(capture), stride)]
+        records = _raw_records(capture)
         batches = Counter(frame for frame, _ in records)
         gameplay.extend((batches[frame], recipe) for frame, recipe in records if frame > loaded_frame)
         loading.extend(recipe for frame, recipe in records if frame <= loaded_frame)
     gameplay.sort(key=lambda item: -item[0])
-    first_use = [recipe for _, recipe in gameplay]
+    return [recipe for _, recipe in gameplay], loading
+
+
+def _parse_seed(seed: bytes):
+    if len(seed) < 24:
+        raise ValueError("Expected a complete warmup seed")
+    magic, version, count, recipes, stride, retained = struct.unpack_from("<4s5I", seed)
+    if (magic != b"BSWP" or version not in (1, 2) or stride != RECIPE_SIZE or count > FULL_LIMIT
+            or recipes > FULL_LIMIT or retained > 256 or (version == 1 and retained)
+            or len(seed) != 24 + count * 16 + (recipes + retained) * stride):
+        raise ValueError("Expected a complete version 1/2 warmup seed")
+    return magic, version, count, recipes, stride, retained
+
+
+def build(captures: list[tuple[bytes, int]], traces: list[bytes], gles_captures: list[tuple[bytes, int]],
+          limit: int = LIMIT, common_first: bool = False) -> bytes:
+    first_use, loading = _split_gameplay(captures) if captures else ([], [])
     ordered = first_use + loading
     if common_first:
         # Sessions recorded at both ends of the graphics options: what every session made comes first, then the rest
@@ -79,13 +106,7 @@ def merge_gles(seed: bytes, captures: list[tuple[bytes, int]], prioritize: bool 
     When requested, captured gameplay bursts lead the list, then captured loading pairs, then old coverage.
     The first 512 pairs are the startup fast path; the background worker visits the same ordered list.
     """
-    if len(seed) < 24:
-        raise ValueError("Expected a complete warmup seed")
-    magic, version, count, recipes, stride, retained = struct.unpack_from("<4s5I", seed)
-    if (magic != b"BSWP" or version not in (1, 2) or stride != RECIPE_SIZE or count > FULL_LIMIT
-            or recipes > FULL_LIMIT or retained > 256 or (version == 1 and retained)
-            or len(seed) != 24 + count * 16 + (recipes + retained) * stride):
-        raise ValueError("Expected a complete version 1/2 warmup seed")
+    magic, version, count, recipes, stride, retained = _parse_seed(seed)
     old = [seed[24 + 16*i:24 + 16*(i+1)] for i in range(count)]
     gameplay, loading = [], []
     for capture, loaded_frame in captures:
@@ -106,6 +127,31 @@ def merge_gles(seed: bytes, captures: list[tuple[bytes, int]], prioritize: bool 
             + b"".join(pairs) + seed[24 + count * 16:])
 
 
+def merge_vulkan(seed: bytes, captures: list[tuple[bytes, int]], prioritize: bool = False) -> bytes:
+    """Merge actual Vulkan recipes; leave the GLES pair table and retained tail byte-identical.
+
+    New recipes are the capture records themselves. Duplicates of fallback recipes already in the
+    seed are dropped. Every previous fallback recipe is kept. Gameplay bursts follow the same order
+    as build(): larger compiling frames first, then loading records (frame <= loaded_frame).
+    When requested, that captured order leads and previous fallback recipes follow.
+    """
+    magic, version, count, recipes, stride, retained = _parse_seed(seed)
+    pair_at = 24 + count * 16
+    pairs = seed[24:pair_at]
+    body = seed[pair_at:]
+    old = [body[i * stride:(i + 1) * stride] for i in range(recipes)]
+    retained_bytes = body[recipes * stride:]
+    gameplay, loading = _split_gameplay(captures)
+    observed = gameplay + loading
+    ordered = list(dict.fromkeys(observed + old if prioritize else old + observed))
+    if len(ordered) > FULL_LIMIT:
+        raise ValueError("Merged Vulkan recipes exceed the device warmup capacity")
+    if len(ordered) < recipes:
+        raise ValueError("Merge dropped fallback recipes")
+    return (struct.pack("<4s5I", magic, version, count, len(ordered), stride, retained)
+            + pairs + b"".join(ordered) + retained_bytes)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("capture", type=Path, nargs="?", help="Vulkan r10-pipelines.raw capture")
@@ -118,17 +164,37 @@ def main():
                         help=f"keep up to {FULL_LIMIT} recipes and pairs, recipes of every capture first (background warm-up)")
     parser.add_argument("--retain-capture", type=Path, action="append", default=[],
                         help="capture restricted to measured foreground bursts whose handles should stay live")
-    parser.add_argument("--merge-seed", type=Path, help="merge GLES captures into this existing v1/v2 seed")
+    parser.add_argument("--merge-seed", type=Path,
+                        help="merge Vulkan r10-pipelines.raw and/or GLES logs into this existing v1/v2 seed")
     parser.add_argument("--prioritize-gles", action="store_true", help="put captured GLES gameplay/loading pairs before old coverage")
+    parser.add_argument("--prioritize-vulkan", action="store_true",
+                        help="put captured Vulkan gameplay bursts, then loading recipes, before old fallback recipes")
     options = parser.parse_args()
     if options.merge_seed:
-        if options.capture or options.also or options.retain_capture or options.gles_trace or not options.gles_capture:
-            parser.error("--merge-seed requires --gles-capture and no Vulkan/trace inputs")
-        contents = merge_gles(options.merge_seed.read_bytes(),
-                              [(Path(path).read_bytes(), int(frame)) for path, frame in options.gles_capture],
-                              options.prioritize_gles)
+        if options.retain_capture or options.gles_trace or options.full:
+            parser.error("--merge-seed does not take --retain-capture, --gles-trace, or --full")
+        vulkan = options.capture is not None or bool(options.also) or options.loaded_frame is not None or options.prioritize_vulkan
+        gles = bool(options.gles_capture) or options.prioritize_gles
+        if options.capture is not None and options.loaded_frame is None:
+            parser.error("Vulkan merge requires the positional capture and --loaded-frame")
+        if options.capture is None and (options.loaded_frame is not None or options.also or options.prioritize_vulkan):
+            parser.error("Vulkan merge requires the positional capture and --loaded-frame")
+        if options.prioritize_gles and not options.gles_capture:
+            parser.error("--prioritize-gles requires --gles-capture")
+        if not vulkan and not gles:
+            parser.error("--merge-seed requires --gles-capture and/or a Vulkan capture with --loaded-frame")
+        contents = options.merge_seed.read_bytes()
+        if options.capture is not None:
+            captures = [(options.capture.read_bytes(), options.loaded_frame)]
+            captures.extend((Path(path).read_bytes(), int(frame)) for path, frame in options.also)
+            contents = merge_vulkan(contents, captures, options.prioritize_vulkan)
+        if options.gles_capture:
+            contents = merge_gles(contents,
+                                  [(Path(path).read_bytes(), int(frame)) for path, frame in options.gles_capture],
+                                  options.prioritize_gles)
         options.output.write_bytes(contents)
-        print(f"Merged GLES coverage into {options.output}: {struct.unpack_from('<I', contents, 8)[0]} pairs")
+        _, _, pairs, pipelines, _, retained = struct.unpack_from("<4s5I", contents)
+        print(f"Merged coverage into {options.output}: {pairs} GLES pairs, {pipelines} Vulkan pipelines, {retained} retained")
         return
     if options.capture is None or options.loaded_frame is None:
         parser.error("capture and --loaded-frame are required unless using --merge-seed")

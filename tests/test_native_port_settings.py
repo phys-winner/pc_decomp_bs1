@@ -50,7 +50,7 @@ public class SettingsDestroyCheck {
     }
 }
 '''
-        with tempfile.TemporaryDirectory(prefix="bioshock-settings-destroy-", dir=ROOT / "build") as temporary:
+        with tempfile.TemporaryDirectory(prefix="bioshock-settings-destroy-") as temporary:
             folder = Path(temporary)
             probe = folder / "SettingsDestroyCheck.java"
             probe.write_text(program.replace("/* METHODS */", methods), encoding="utf-8")
@@ -151,6 +151,18 @@ public class NativePortCheck {
         assert GameActivity.portSetting("touchAcceleration",null).equals("1");
         assert GameActivity.portSetting("touchAcceleration","2")==null;
         assert GameActivity.portSetting("touchAcceleration","0").equals("0");
+        assert GameActivity.portSetting("padAimAssist",null).equals("1");
+        assert GameActivity.portSetting("padAimAssist","yes")==null;
+        assert GameActivity.portSetting("padAimAssist","0").equals("0");
+        assert !new PortPreferences(a.files).getBoolean("padAimAssist",true);
+        assert GameActivity.portSetting("padAimAssist","1").equals("1");
+        assert new PortPreferences(a.files).getBoolean("padAimAssist",false);
+        assert GameActivity.portSetting("touchFireLook",null).equals("1");
+        assert GameActivity.portSetting("touchFireLook","2")==null;
+        assert GameActivity.portSetting("touchFireLook","0").equals("0");
+        assert !new PortPreferences(a.files).getBoolean("touchFireLook",true);
+        assert GameActivity.portSetting("touchFireLook","1").equals("1");
+        assert new PortPreferences(a.files).getBoolean("touchFireLook",false);
         a.handler.drain();a.controls.reloads=0;
         assert GameActivity.portSetting("hudClear",null).equals("112.0")&&GameActivity.portSetting("hudClear","3")==null;
         assert GameActivity.portSetting("touchSensitivity",null).equals("0.22");
@@ -230,7 +242,7 @@ public class NativePortCheck {
         assert new PortPreferences(a.files).getInt("playerFov",0)==110&&new PortPreferences(a.files).getInt("weaponFov",0)==68;
         assert GameActivity.portSetting("playerFov","54")==null&&GameActivity.portSetting("weaponFov","101")==null;
         int validSaves=a.saves;
-        for(String[] entry:new String[][]{{"renderer","../other"},{"fpsLimit","60"},{"fpsLimit","NaN"},{"touchScale","Infinity"},{"touchScale","0.649"},{"touchOpacity","1.01"},{"touchSensitivity","3.01"},{"touchGyro","5"},{"touchGyro","1.5"},{"mobileShaders","true"},{"touchInvertY","yes"},{"uiScale","1.51"},{"touchVehicleProfile","1"},{"renderScale","49"},{"renderScale","101"},{"upscaler","2"},{"upscaler","3"},{"unknown","1"},{"fpsChoices","60"},{"editLayout","0"},{"resetLayout",null},{"touchScheme","4"},{"touchScheme","-1"},{"iosUiScale","2.1"},{"iosUiScale","0.49"},{"hapticStrength","1.01"},{"haptic","yes"},{"touchAimAssist","2"}}){
+        for(String[] entry:new String[][]{{"renderer","../other"},{"fpsLimit","60"},{"fpsLimit","NaN"},{"touchScale","Infinity"},{"touchScale","0.649"},{"touchOpacity","1.01"},{"touchSensitivity","3.01"},{"touchGyro","5"},{"touchGyro","1.5"},{"mobileShaders","true"},{"touchInvertY","yes"},{"uiScale","1.51"},{"touchVehicleProfile","1"},{"renderScale","49"},{"renderScale","101"},{"upscaler","2"},{"upscaler","3"},{"unknown","1"},{"fpsChoices","60"},{"editLayout","0"},{"resetLayout",null},{"touchScheme","4"},{"touchScheme","-1"},{"iosUiScale","2.1"},{"iosUiScale","0.49"},{"hapticStrength","1.01"},{"haptic","yes"},{"touchAimAssist","2"},{"touchFireLook","yes"}}){
             assert GameActivity.portSetting(entry[0],entry[1])==null:Arrays.toString(entry);
         }
         assert a.saves==validSaves:"Invalid input must not persist";
@@ -282,7 +294,7 @@ public class NativePortCheck {
     }
 }
 '''
-        with tempfile.TemporaryDirectory(prefix="bioshock-native-settings-", dir=ROOT / "build") as temporary:
+        with tempfile.TemporaryDirectory(prefix="bioshock-native-settings-") as temporary:
             folder = Path(temporary)
             probe = folder / "NativePortCheck.java"
             probe.write_text(program.replace("/* METHODS */", methods).replace("/* RENDERER_MODE */", renderer_mode), encoding="utf-8")
@@ -382,7 +394,7 @@ public class LauncherRendererCheck {
 ''',
         }
         java = Path(os.environ["JAVA_HOME"]) / "bin"
-        with tempfile.TemporaryDirectory(prefix="bioshock-launcher-renderer-", dir=ROOT / "build") as temporary:
+        with tempfile.TemporaryDirectory(prefix="bioshock-launcher-renderer-") as temporary:
             folder = Path(temporary)
             paths = []
             for name, content in sources.items():
@@ -452,7 +464,7 @@ int main(void){
     puts("PASS production settings JNI: read/write/nulls, output/write bounds, long FPS list, attach/detach, local references and cleared callback exceptions");
 }
 '''
-        with tempfile.TemporaryDirectory(prefix="bioshock-settings-jni-", dir=ROOT / "build") as temporary:
+        with tempfile.TemporaryDirectory(prefix="bioshock-settings-jni-") as temporary:
             folder = Path(temporary)
             probe, obj, binary = folder / "probe.c", folder / "probe.obj", folder / "probe.exe"
             probe.write_text(program.replace("/* ACTUAL */", actual), encoding="utf-8")

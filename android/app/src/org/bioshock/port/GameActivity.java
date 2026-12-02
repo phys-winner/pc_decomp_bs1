@@ -70,7 +70,10 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     static native void nativeTouchOptions(boolean enabled, int promptMode);
     static native void nativeRadialAim(int mode, int commit);
     static native void nativeTouchAim(boolean on);
+    static native void nativePadAim(boolean on);
     static native long nativeTouchContext();
+    /** Shader warmup for the menu card: see ShaderProgress for the bit layout. */
+    static native long nativeShaderProgress();
     static native int nativeTouchVehicle();
     static native void nativeSettings(boolean controls);
     private static native boolean nativeCheat(int command);
@@ -150,14 +153,18 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     }
 
     void savePortSettings(Runnable complete) {
+        if (settingsIO.isShutdown()) return;
         settingsIO.execute(() -> {
             try {
                 portPreferences.save();
                 handler.post(() -> {
-                    if (complete != null && !isFinishing()) complete.run();
+                    if (complete != null && !settingsIO.isShutdown() && !isFinishing()) complete.run();
                 });
             } catch (IOException error) {
-                handler.post(() -> Toast.makeText(this, "Не удалось сохранить настройки: " + error.getMessage(), Toast.LENGTH_LONG).show());
+                handler.post(() -> {
+                    if (!settingsIO.isShutdown())
+                        Toast.makeText(this, "Не удалось сохранить настройки: " + error.getMessage(), Toast.LENGTH_LONG).show();
+                });
             }
         });
     }
@@ -207,7 +214,10 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             pauseDialog = null;
             Runnable next = afterPauseDialog;
             afterPauseDialog = null;
-            if (started && activityResumed && surfaceReady && inputDialog == null) nativePause(false);
+            if (started && activityResumed && surfaceReady && inputDialog == null) {
+                nativePause(false);
+                if (controls != null) controls.refreshGyro();
+            }
             immersive();
             if (next != null && activityResumed) handler.post(next);
         });
@@ -285,6 +295,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         float minimum = 0, maximum = 0, fallback = 0;
         switch (key) {
         case "touchacceleration":
+        case "touchfirelook":
+        case "padaimassist":
             if (value != null) {
                 if (!"0".equals(value) && !"1".equals(value)) return null;
                 preferences.put(key, "1".equals(value));
@@ -664,6 +676,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void applyFrameRate() {
+        // A display change may already be queued when the activity is destroyed.
+        if (settingsIO.isShutdown()) return;
         Display display = gameDisplay();
         float target = fpsLimit();
         if (display == null || target < 1) return;
@@ -681,7 +695,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void refreshPortSettings() {
-        if (settingsRefreshPending) return;
+        if (settingsIO.isShutdown() || settingsRefreshPending) return;
         settingsRefreshPending = true;
         settingsIO.execute(() -> {
             try {
@@ -694,7 +708,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 }
                 handler.post(() -> {
                     settingsRefreshPending = false;
-                    if (!isFinishing() && controls != null) {
+                    if (!settingsIO.isShutdown() && !isFinishing() && controls != null) {
                         if (changed) { applyFrameRate(); controls.requestSettingsReload(); }
                         if (edit) controls.requestLayoutEditor();
                     }
@@ -702,7 +716,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             } catch (IOException error) {
                 handler.post(() -> {
                     settingsRefreshPending = false;
-                    status.setText("Не удалось прочитать настройки управления: " + error.getMessage());
+                    if (!settingsIO.isShutdown())
+                        status.setText("Не удалось прочитать настройки управления: " + error.getMessage());
                 });
             }
         });
@@ -804,7 +819,10 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             }).create();
         inputDialog.setOnDismissListener(dialog -> {
             inputDialog = null;
-            if (started && activityResumed && surfaceReady && pauseDialog == null) nativePause(false);
+            if (started && activityResumed && surfaceReady && pauseDialog == null) {
+                nativePause(false);
+                if (controls != null) controls.refreshGyro();
+            }
             immersive();
         });
         inputDialog.show();
@@ -860,6 +878,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        CrashReport.recordGameStart(this, getIntent().getBooleanExtra(CrashReport.EXTRA_WATCHED, false)
+            ? getIntent().getLongExtra(CrashReport.EXTRA_STARTED, 0) : 0);
         launch = Launch.attach(this);
         System.loadLibrary("bioshock");
         setVolumeControlStream(android.media.AudioManager.STREAM_MUSIC);
@@ -992,7 +1012,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 () -> getAssets().open("native-profile-default.ini"), language);
             NativeProfile.seedMobileShaders(userdata, false, null);
             SessionLog.begin(this, userdata, crashMonitoring());
-            if (crashMonitoring()) CrashReport.rememberSessionLog(this, new File(userdata, SessionLog.LOG));
+            if (crashMonitoring() && getIntent().getBooleanExtra(CrashReport.EXTRA_WATCHED, false)) CrashReport.rememberSessionLog(this, new File(userdata, SessionLog.LOG));
             error = nativePortOverlay(preparePortOverlay(), false);
         } catch (IOException failure) {
             refuse("Не удалось подготовить настройки игры: " + failure.getMessage());
@@ -1019,12 +1039,13 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         handler.post(progress);
     }
 
+    private final Runnable frameRateUpdate = this::applyFrameRate;
     private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
         @Override public void onDisplayAdded(int displayId) { }
         @Override public void onDisplayRemoved(int displayId) { }
         @Override public void onDisplayChanged(int displayId) {
             Display display = gameDisplay();
-            if (display != null && displayId == display.getDisplayId()) handler.post(GameActivity.this::applyFrameRate);
+            if (display != null && displayId == display.getDisplayId()) handler.post(frameRateUpdate);
         }
     };
 
@@ -1089,6 +1110,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         if (currentActivity == this) currentActivity = null;
         if (displayManager != null) displayManager.unregisterDisplayListener(displayListener);
         handler.removeCallbacks(progress);
+        handler.removeCallbacks(frameRateUpdate);
         if (fpsOverlay != null) fpsOverlay.stop();
         settingsIO.shutdown();
         super.onDestroy();

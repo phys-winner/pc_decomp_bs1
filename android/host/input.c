@@ -101,6 +101,8 @@ static int touch_game_active, touch_game_seen, touch_game_logged;
 static int touch_vehicle = -1;
 static uint32_t touch_game_snapshot[4];
 extern int void_touch_game_read(uint32_t out[4]) __attribute__((weak));
+extern int void_touch_shader_menu(void) __attribute__((weak));
+extern int r10_shader_warm_progress(uint32_t *done, uint32_t *total) __attribute__((weak));
 extern int void_touch_gamepad_present(void) __attribute__((weak));
 extern int void_touch_ui_mouse(uint32_t out[2]) __attribute__((weak));
 extern int void_touch_ui_position(int x, int y) __attribute__((weak));
@@ -1939,6 +1941,15 @@ JNIEXPORT jint JNICALL Java_org_bioshock_port_GameActivity_nativeRumble(JNIEnv *
 JNIEXPORT void JNICALL Java_org_bioshock_port_GameActivity_nativeTouchReset(JNIEnv *env, jclass cls)
 {
     (void)env; (void)cls; void_input_touch_reset();
+}
+#include "shader_progress.h"
+JNIEXPORT jlong JNICALL Java_org_bioshock_port_GameActivity_nativeShaderProgress(JNIEnv *env, jclass cls)
+{
+    (void)env; (void)cls;
+    uint32_t done = 0, total = 0;
+    int compiling = r10_shader_warm_progress ? r10_shader_warm_progress(&done, &total) : 0;
+    int menu = void_touch_shader_menu ? void_touch_shader_menu() : 0;
+    return (jlong)bioshock_shader_progress_pack(done, total, compiling, menu);
 }
 JNIEXPORT jlong JNICALL Java_org_bioshock_port_GameActivity_nativeTouchContext(JNIEnv *env, jclass cls)
 {

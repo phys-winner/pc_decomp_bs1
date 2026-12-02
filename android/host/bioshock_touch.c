@@ -20,6 +20,7 @@ enum { SCENE_INPUT_NORMAL, SCENE_INPUT_LOCKED, SCENE_INPUT_MOVEMENT };
 static int touch_scene_input;
 static uint32_t touch_options = 3; /* enabled, touch prompts */
 static int touch_aim, touch_aim_ready;
+static int pad_aim = 1; /* Preserve original pad assist before the first settings reload. */
 
 void void_bioshock_touch_options(int enabled, int prompt_mode)
 {
@@ -35,6 +36,11 @@ int void_bioshock_touch_enabled(void)
 void void_bioshock_touch_aim(int on)
 {
     __atomic_store_n(&touch_aim, on ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+void void_bioshock_pad_aim(int on)
+{
+    __atomic_store_n(&pad_aim, on ? 1 : 0, __ATOMIC_RELEASE);
 }
 
 int void_bioshock_touch_aim_active(void)
@@ -55,6 +61,11 @@ JNIEXPORT void JNICALL Java_org_bioshock_port_GameActivity_nativeTouchAim(JNIEnv
 {
     (void)env; (void)cls;
     void_bioshock_touch_aim(on == JNI_TRUE);
+}
+JNIEXPORT void JNICALL Java_org_bioshock_port_GameActivity_nativePadAim(JNIEnv *env, jclass cls, jboolean on)
+{
+    (void)env; (void)cls;
+    void_bioshock_pad_aim(on == JNI_TRUE);
 }
 #endif
 
@@ -139,12 +150,14 @@ static uint32_t touch_property(uint32_t cls, const char *expected)
     return touch_typed_property(cls, expected, "ObjectProperty");
 }
 
-/* Saved controller aim bits, restored when touch gameplay ends or a physical pad arrives. */
+/* Separate touch/pad snapshots restore the game bits when each override ends. */
 typedef struct {
     uint32_t object, offset, mask;
     int saved_on, valid;
 } touch_aim_slot;
 static touch_aim_slot touch_aim_soft, touch_aim_sticky;
+static touch_aim_slot pad_aim_soft, pad_aim_sticky, pad_aim_auto;
+static int pad_aim_applied;
 
 static void touch_aim_restore(touch_aim_slot *slot)
 {
@@ -183,14 +196,24 @@ static void touch_aim_write(touch_aim_slot *slot, uint32_t object, uint32_t fiel
 static void touch_apply_aim(uint32_t player)
 {
     int physical = void_input_pad_present && void_input_pad_present();
+    int pad_apply = physical && player &&
+        !__atomic_load_n(&pad_aim, __ATOMIC_ACQUIRE);
     int apply = touch_gamepad_present && !physical && player;
+    /* Restore the outgoing owner before the incoming path takes its snapshot. */
+    if (!pad_apply) {
+        touch_aim_restore(&pad_aim_soft);
+        touch_aim_restore(&pad_aim_sticky);
+        touch_aim_restore(&pad_aim_auto);
+        if (pad_aim_applied) void_log("[pad] aim assist restored");
+        pad_aim_applied = 0;
+    }
     if (!apply) {
         __atomic_store_n(&touch_aim_ready, 0, __ATOMIC_RELEASE);
         touch_aim_restore(&touch_aim_soft);
         touch_aim_restore(&touch_aim_sticky);
-        return;
+        if (!pad_apply) return;
     }
-    static uint32_t owner_class, input_field, input_class, soft_field, sticky_field;
+    static uint32_t owner_class, input_field, input_class, soft_field, sticky_field, auto_field;
     static int missing_logged;
     uint32_t cls = touch_class(player);
     if (cls != owner_class) {
@@ -203,13 +226,29 @@ static void touch_apply_aim(uint32_t player)
     if (!player_input || input_cls != input_class) {
         touch_aim_restore(&touch_aim_soft);
         touch_aim_restore(&touch_aim_sticky);
+        touch_aim_restore(&pad_aim_soft);
+        touch_aim_restore(&pad_aim_sticky);
+        touch_aim_restore(&pad_aim_auto);
         input_class = input_cls;
+        auto_field = input_cls && touch_is_a(input_cls, "GamepadPlayerInput") ?
+            touch_typed_field(input_cls, "AutoAim", "BoolProperty") : 0;
         soft_field = input_cls ? touch_typed_field(input_cls, "SoftLockOn", "BoolProperty") : 0;
         sticky_field = input_cls ? touch_typed_field(input_cls, "StickyTargetOn", "BoolProperty") : 0;
         if (input_cls && !soft_field && !sticky_field && !missing_logged) {
             missing_logged = 1;
             void_log("[touch] SoftLockOn/StickyTargetOn unavailable on PlayerInput; keeping direct touch look");
         }
+    }
+    if (pad_apply) {
+        touch_aim_write(&pad_aim_soft, player_input, soft_field, 0);
+        touch_aim_write(&pad_aim_sticky, player_input, sticky_field, 0);
+        /* Reflected bool metadata supplies the exact offset/mask; preserve walk and other bits. */
+        touch_aim_write(&pad_aim_auto, player_input, auto_field, 0);
+        if (pad_aim_soft.valid && pad_aim_sticky.valid && !pad_aim_applied) {
+            void_log("[pad] aim assist off: SoftLockOn=0 StickyTargetOn=0");
+            pad_aim_applied = 1;
+        }
+        return;
     }
     int enabled = __atomic_load_n(&touch_aim, __ATOMIC_ACQUIRE);
     if (player_input) {
@@ -346,6 +385,13 @@ static int menu_control = 1;
 static int menu_brightness;
 static int menu_picker;
 static int menu_pause;
+static int shader_menu;
+static int touch_pause_root(uint32_t movie);
+
+int void_touch_shader_menu(void)
+{
+    return __atomic_load_n(&shader_menu, __ATOMIC_ACQUIRE);
+}
 static int menu_plasminow;
 static void touch_plasminow_pointer(uint32_t scene);
 
@@ -379,6 +425,8 @@ static int touch_movie_menu(uint32_t viewport)
             touch_typed_property(cls, "PlayingMovies", "ArrayProperty") : 0;
     }
     uint32_t signature = 0;
+    char movie_names[512] = "";
+    size_t movie_names_used = 0;
     int menu = 0;
     menu_picker = 0;
     menu_pause = 0;
@@ -391,6 +439,12 @@ static int touch_movie_menu(uint32_t viewport)
         uint32_t movie = MEM32(array + i * 4);
         char *name = touch_object_name(movie);
         if (name) {
+            if (movie_names_used < sizeof movie_names - 1) {
+                int n = snprintf(movie_names + movie_names_used, sizeof movie_names - movie_names_used,
+                        "%s%s%s", movie_names_used ? "," : "", name, touch_movie_input(movie) ? "*" : "");
+                if (n > 0) movie_names_used += (size_t)n < sizeof movie_names - movie_names_used ?
+                    (size_t)n : sizeof movie_names - movie_names_used - 1;
+            }
             if (!strcmp(name, "HUD") && touch_member(movie, 268) && MEM32(movie + 268)) touch_hud_movie = movie;
             if (strcmp(name, "HUD") && touch_movie_input(movie)) {
                 menu = 1;
@@ -408,6 +462,12 @@ static int touch_movie_menu(uint32_t viewport)
         free(name);
     }
 done: {
+    __atomic_store_n(&shader_menu, menu && menu_pause && touch_pause_root(menu_scene), __ATOMIC_RELEASE);
+    static char previous_names[512];
+    if (strcmp(previous_names, movie_names)) {
+        void_log("[touch] PlayingMovies=%s inputPause=%d (*=input)", movie_names, menu && menu_pause);
+        memcpy(previous_names, movie_names, sizeof previous_names);
+    }
     static uint32_t previous_signature;
     static int previous_menu = -1;
     if (signature != previous_signature) {
@@ -471,6 +531,21 @@ void void_bioshock_render_poll(void)
 uint32_t void_bioshock_find_function(uint32_t object, const char *name)
 {
     return void_machine_is_owned() ? touch_typed_field(touch_class(object), name, "Function") : 0;
+}
+
+char *void_bioshock_touch_object_name(uint32_t object)
+{
+    return touch_object_name(object);
+}
+
+char *void_bioshock_touch_class_name(uint32_t object)
+{
+    return touch_class_name(object);
+}
+
+uint32_t void_bioshock_touch_property_offset(uint32_t object, const char *name, const char *type)
+{
+    return void_machine_is_owned() ? touch_typed_property(touch_class(object), name, type) : 0;
 }
 
 int void_bioshock_is_a(uint32_t object, const char *name)
@@ -1263,6 +1338,25 @@ static void plasmi_restore(const plasmi_guest_state *s)
     g_fp_sp = s->sp;
 #endif
     void_regs_load(&s->regs);
+}
+
+/* pausePC defines PauseScreen=2 and StartScreen=17. Read the movie's actual
+ * timeline, not bInMainMenu (which remains true throughout front-end sub-pages).
+ * Each root has its own confirmation clip; frame 1 means hidden. Missing or
+ * malformed variables fail closed. Queries run only on the owned guest thread. */
+static int touch_pause_root(uint32_t movie)
+{
+    if (!void_machine_is_owned() || !touch_member(movie, 268)) return 0;
+    uint32_t root = MEM32(movie + 268), table = touch_member(root, 0) ? MEM32(root) : 0;
+    if (!touch_member(table, 88) || MEM32(table + 88) != 0x10BF6690u) return 0;
+    plasmi_guest_state saved;
+    plasmi_save(&saved);
+    float frame = touch_movie_number(root, "_currentframe");
+    float modal = NAN;
+    if (frame == 2) modal = touch_movie_number(root, "ConfirmBox._currentframe");
+    if (frame == 17) modal = touch_movie_number(root, "ConfirmExitToWindowsScreen._currentframe");
+    plasmi_restore(&saved);
+    return (frame == 2 || frame == 17) && modal == 1;
 }
 
 static int plasmi_bool(uint32_t root, const char *path)

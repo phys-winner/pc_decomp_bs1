@@ -1,6 +1,7 @@
 /* Register file, dispatch, CPUID, x87 helpers and fatal diagnostics. */
 #define _GNU_SOURCE
 #include "host.h"
+#include "qa_spatial.h"
 #include "replacements/crash_marker.h"
 #include <dlfcn.h>
 #include <link.h>
@@ -1846,6 +1847,7 @@ static void bioshock_console_command(const char *requested)
     const char *qa_command = requested ? NULL : getenv("BIOSHOCK_QA_CONSOLE");
     char qa_file_command[256];
     const char *qa_file = requested ? NULL : getenv("BIOSHOCK_QA_CONSOLE_FILE");
+    int from_qa_file = 0;
     if (qa_file && *qa_file && !bioshock_navigation_medical) {
         FILE *file = fopen(qa_file, "rb");
         if (!file) { void_log("[navigation] QA command file unavailable"); return; }
@@ -1855,6 +1857,7 @@ static void bioshock_console_command(const char *requested)
         qa_file_command[strcspn(qa_file_command, "\r\n")] = 0;
         if (!*qa_file_command) return;
         qa_command = qa_file_command;
+        from_qa_file = 1;
     }
     static unsigned qa_next;
     unsigned qa_count = 0, qa_index = 0;
@@ -1871,6 +1874,16 @@ static void bioshock_console_command(const char *requested)
     }
     const char *command = requested ? requested : qa_command && *qa_command && !bioshock_navigation_medical ? qa_command :
         bioshock_navigation_medical ? "open 1-Medical" : "open 1-Welcome";
+    if (qa_spatial_should_intercept(requested != NULL, from_qa_file, command)) {
+        void_machine_enter();
+        qa_spatial_run(command);
+        void_machine_leave();
+        if (qa_count) {
+            void_log("[navigation] QA command %u of %u", qa_index + 1, qa_count);
+            ++qa_next;
+        }
+        return;
+    }
     extern uint32_t void_bioshock_find_function(uint32_t object, const char *name);
     const uint32_t process_event = 0x10967870u;
     void_machine_enter();

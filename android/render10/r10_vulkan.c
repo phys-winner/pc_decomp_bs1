@@ -830,7 +830,8 @@ static int begin_pass_area(r10_view **rtv, uint32_t count, r10_view *dsv, const 
     }
     VkRenderPass pass = render_pass(&k);
     cur.pass = render_pass(&compatible);
-    VkFramebuffer fb = framebuffer(cur.pass, views, n, w, h);
+    /* Use the actual load/store pass for framebuffer creation as a conservative PanVK workaround. */
+    VkFramebuffer fb = framebuffer(pass, views, n, w, h);
     VkRenderPassBeginInfo bi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, NULL, pass, fb, { { 0, 0 }, { rw, rh } }, n, clears };
     if (r10_dev && r10_dev->tracing && gpu_timer_pool) {
         if (!pass_timer_pool) {
@@ -1454,7 +1455,19 @@ static int create_swapchain(void)
         ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
         r = create_swapchain_images(&ci);
     }
-    if (r != VK_SUCCESS) { R10_LOG("Vulkan: swap chain creation %d", r); vk_present_refused(r, "vkCreateSwapchainKHR"); return 0; }
+    if (r != VK_SUCCESS) {
+        const char *driver = getenv("BIOSHOCK_VULKAN_DRIVER");
+        const char *linear = getenv("MESA_GRALLOC_LINEAR");
+        char what[160];
+        int explained = driver && !strcmp(driver, "panvk") && (int)r == -1000072003 &&
+                        r10_panvk_external_handle_reason(what, sizeof what, linear);
+        if (explained)
+            R10_LOG("Vulkan: vkCreateSwapchainKHR %d, MESA_GRALLOC_LINEAR=%s", (int)r, linear ? linear : "unset");
+        else R10_LOG("Vulkan: swap chain creation %d", r);
+        /* This ICD latches MESA_GRALLOC_LINEAR on the first gralloc-usage call inside this failure. Do not retry. */
+        vk_present_refused(r, explained ? what : "vkCreateSwapchainKHR");
+        return 0;
+    }
     R10_LOG("Vulkan: swap chain %ux%u, %u images, transform %u, present mode %s", swap_w, swap_h, swap_count,
             (unsigned)swap_transform, ci.presentMode == VK_PRESENT_MODE_MAILBOX_KHR ? "MAILBOX" : "FIFO");
     return 1;
@@ -1574,21 +1587,39 @@ static void load_pipeline_cache(void)
 {
     const char *dir = void_data_dir();
     const char *driver = getenv("BIOSHOCK_VULKAN_DRIVER");
-    snprintf(pipeline_cache_path, sizeof pipeline_cache_path, "%s/r10-pipeline-cache-%s.bin", dir ? dir : ".", driver && *driver ? driver : "system");
+    if (!r10_pipeline_cache_path(pipeline_cache_path, sizeof pipeline_cache_path, dir, driver,
+                                 gpu_props.vendorID, gpu_props.deviceID, gpu_props.driverVersion,
+                                 gpu_props.pipelineCacheUUID)) {
+        pipeline_cache_path[0] = 0;
+        R10_LOG("Vulkan: pipeline cache path does not fit");
+    }
     void *data = NULL;
     size_t size = 0;
-    FILE *f = fopen(pipeline_cache_path, "rb");
+    FILE *f = pipeline_cache_path[0] ? fopen(pipeline_cache_path, "rb") : NULL;
     if (f) {
         fseek(f, 0, SEEK_END);
         long n = ftell(f);
         fseek(f, 0, SEEK_SET);
-        if (n > 32 && n < (64l << 20)) {
+        if (n >= 32 && n < (64l << 20)) {
             data = malloc((size_t)n);
             if (data && fread(data, 1, (size_t)n, f) == (size_t)n) size = (size_t)n;
+            else { free(data); data = NULL; }
+        } else if (n > 0) {
+            R10_LOG("Vulkan: pipeline cache rejected (truncated, %ld bytes, vendor %08X, device %08X)",
+                    n, gpu_props.vendorID, gpu_props.deviceID);
         }
         fclose(f);
     }
-    /* A cache of another driver or GPU is ignored by the driver itself (header check). */
+    /* Reject a header whose version, vendor, device, or pipelineCacheUUID is not this GPU.
+     * The file name already includes that identity, so a foreign cache is not overwritten. */
+    if (data && !r10_pipeline_cache_header_matches(data, size, gpu_props.vendorID, gpu_props.deviceID,
+                                                   gpu_props.pipelineCacheUUID)) {
+        R10_LOG("Vulkan: pipeline cache rejected (header, %zu bytes, vendor %08X, device %08X)",
+                size, gpu_props.vendorID, gpu_props.deviceID);
+        free(data);
+        data = NULL;
+        size = 0;
+    }
     VkPipelineCacheCreateInfo ci = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, NULL, 0, size, data };
     if (vkCreatePipelineCache(device, &ci, NULL, &pipeline_cache) != VK_SUCCESS) {
         ci.initialDataSize = 0; ci.pInitialData = NULL;
@@ -1714,6 +1745,35 @@ static int vk_init_inner(r10_device *d)
         r10_start_error("the %s driver is not active (device %s)", getenv("BIOSHOCK_VULKAN_DRIVER") ? getenv("BIOSHOCK_VULKAN_DRIVER") : "system",
                         gpu_props.deviceName);
         return 0;
+    }
+    {
+        const char *driver = getenv("BIOSHOCK_VULKAN_DRIVER");
+        uint32_t qa_mask = 0;
+        int qa = driver && !strcmp(driver, "panvk") && r10_panvk_parse_options(getenv("BIOSHOCK_PANVK_OPTS"), &qa_mask);
+        uint32_t requested = qa ? qa_mask : panvk_options;
+        uint32_t effective = r10_panvk_options_for_driver(driver, requested, qa, gpu_props.deviceID, gpu_props.deviceName);
+        panvk_options = effective;
+        if (driver && !strcmp(driver, "panvk")) {
+            if (effective != requested)
+                R10_LOG("Vulkan: PanVK opts filtered requested 0x%x effective 0x%x GPU id %08X (%s)",
+                        requested, effective, gpu_props.deviceID, gpu_props.deviceName);
+            if (setenv("R10_PANVK_DEFER_OCCLUSION", r10_panvk_defer_occlusion_value(effective), 1) != 0) {
+                r10_start_error("cannot set R10_PANVK_DEFER_OCCLUSION");
+                return 0;
+            }
+            /* Gralloc usage, which caches MESA_GRALLOC_LINEAR, runs later inside swapchain creation. */
+            const char *linear = getenv("MESA_GRALLOC_LINEAR");
+            if (r10_panvk_force_linear(driver, gpu_props.deviceName, linear)) {
+                char previous_linear[16];
+                snprintf(previous_linear, sizeof previous_linear, "%s", linear ? linear : "unset");
+                if (setenv("MESA_GRALLOC_LINEAR", "1", 1) != 0) {
+                    r10_start_error("cannot set MESA_GRALLOC_LINEAR");
+                    return 0;
+                }
+                R10_LOG("Vulkan: PanVK %s forces linear window buffers (was %s)",
+                        gpu_props.deviceName, previous_linear);
+            }
+        }
     }
     vkGetPhysicalDeviceFeatures(gpu, &gpu_features);
     vkGetPhysicalDeviceMemoryProperties(gpu, &mem_props);
@@ -3313,6 +3373,18 @@ static struct {
     pthread_t threads[WARM_WORKERS_MAX];
 } warm;
 
+/* Separate from warm: shutdown resets that render-thread state with memset. */
+static uint32_t warm_processed, warm_total;
+static int warm_running;
+
+static int vk_warm_progress(uint32_t *done, uint32_t *total)
+{
+    int running = __atomic_load_n(&warm_running, __ATOMIC_ACQUIRE);
+    *total = __atomic_load_n(&warm_total, __ATOMIC_RELAXED);
+    *done = __atomic_load_n(&warm_processed, __ATOMIC_RELAXED);
+    return running && *done < *total;
+}
+
 /* Whoever drops the last reference logs and frees the list: a worker can finish before the starting thread has
  * created the next one (Grok's review of 2026-11-25: a count compared with a worker total not yet published
  * freed the list under a running worker). */
@@ -3324,6 +3396,7 @@ static void warm_release(void)
             __atomic_load_n(&warm.ready, __ATOMIC_RELAXED), warm.count, (r10_now_ns() - warm.start_ns) / 1e9,
             __atomic_load_n(&warm.workers, __ATOMIC_ACQUIRE), taken < warm.count ? ", stopped" : "");
     free(__atomic_exchange_n(&warm.recipes, NULL, __ATOMIC_ACQ_REL));
+    __atomic_store_n(&warm_running, 0, __ATOMIC_RELEASE);
 }
 
 static void *warm_worker(void *arg)
@@ -3336,6 +3409,7 @@ static void *warm_worker(void *arg)
         uint32_t i = __atomic_fetch_add(&warm.next, 1, __ATOMIC_RELAXED);
         if (i >= warm.count) break;
         if (warm_recipe_make(&warm.recipes[i], &own, 1)) __atomic_add_fetch(&warm.ready, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&warm_processed, 1, __ATOMIC_RELAXED);
     }
     while (own) { pass_entry *e = own; own = e->next; vkDestroyRenderPass(device, e->pass, NULL); free(e); }
     warm_release();
@@ -3387,6 +3461,9 @@ static void warm_pipelines(void)
         return;
     }
     warm.start_ns = start;
+    __atomic_store_n(&warm_processed, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&warm_total, warm.count, __ATOMIC_RELAXED);
+    __atomic_store_n(&warm_running, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&warm.refs, 1, __ATOMIC_RELEASE);   /* this thread's, dropped after the last create */
     uint32_t started = 0;
     for (uint32_t i = 0; i < workers; ++i) {
@@ -3402,6 +3479,7 @@ static void warm_pipelines(void)
 /* Shutdown: the workers finish the pipeline they are making; the cache is saved after them. */
 static void warm_stop(void)
 {
+    __atomic_store_n(&warm_running, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&warm.stop, 1, __ATOMIC_RELEASE);
     for (uint32_t i = 0; i < warm.workers; ++i) pthread_join(warm.threads[i], NULL);
     memset(&warm, 0, sizeof warm);
@@ -4686,5 +4764,5 @@ r10_backend r10_vulkan_backend = {
     vk_view_create, vk_view_destroy, vk_sampler_create, vk_sampler_destroy, vk_shader_create, vk_shader_destroy,
     vk_layout_destroy, vk_state_destroy, vk_clear_rtv, vk_clear_dsv, vk_draw, vk_query_create, vk_query_destroy,
     vk_query_begin, vk_query_end, vk_query_poll, vk_flush, vk_present, vk_read_region, vk_upscale,
-    vk_samples, 0, vk_resource_store, vk_memory_line, vk_buffer_read,
+    vk_samples, 0, vk_resource_store, vk_memory_line, vk_buffer_read, vk_warm_progress,
 };

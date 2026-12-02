@@ -51,8 +51,20 @@ public class Log {
     public static int w(String tag,String text,Throwable error){return 0;}
 }
 ''',
+    "android/app/ApplicationExitInfo.java": r'''
+package android.app;
+public class ApplicationExitInfo {
+    public static final int REASON_EXIT_SELF = 1;
+    public static final int REASON_USER_REQUESTED = 10;
+    public static final int REASON_USER_STOPPED = 11;
+    public static final int REASON_OTHER = 13;
+    public static final int REASON_PACKAGE_STATE_CHANGE = 15;
+    public static final int REASON_PACKAGE_UPDATED = 16;
+}
+''',
     "org/bioshock/port/CrashReportCheck.java": r'''
 package org.bioshock.port;
+import android.app.ApplicationExitInfo;
 import android.content.Context;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
@@ -112,6 +124,18 @@ public class CrashReportCheck {
         check(new File(System.getProperty("crash.external"),"BioShock/crashes").equals(CrashReport.reportDirectory(new File(root,"files"))), "reports go to /sdcard/BioShock/crashes");
         check("Game exited with code 70".equals(CrashReport.exitReason(1,70,"exit",false)), "exit code");
         check("Игра завершилась с кодом 70".equals(CrashReport.exitReason(1,70,null,true)), "exit code ru");
+
+        int other = ApplicationExitInfo.REASON_OTHER;
+        check(CrashReport.quietExit(null, 0, other, 0, "SwipeUpClean"), "SwipeUpClean status 0 is quiet");
+        check(CrashReport.quietExit(null, 0, other, 0, "remove task"), "AOSP remove task is quiet");
+        check(CrashReport.quietExit(null, 0, other, 0, "remove-task"), "remove-task is quiet");
+        check(CrashReport.quietExit(null, 0, other, 0, "[REMOVE TASK] remove task"), "prefixed remove task is quiet");
+        check(CrashReport.quietExit(null, 0, other, 0, "remove-by-pid#2649"), "remove-by-pid is quiet");
+        check(!CrashReport.quietExit(null, 0, other, 0, "excessive cpu"), "excessive cpu is not quiet");
+        check(!CrashReport.quietExit(null, 0, other, 0, null), "REASON_OTHER without a description is not quiet");
+        String fault = CrashReport.logReason("[void] fault signal=SIGSEGV code=2 addr=0x1 tid=1\n[void] host signal 11\n", false);
+        check(fault != null && !CrashReport.quietExit(fault, 0, other, 0, "SwipeUpClean"), "SwipeUpClean with a log fault is not quiet");
+        check(!CrashReport.quietExit(null, 70, other, 0, "SwipeUpClean"), "SwipeUpClean with a non-zero exit code is not quiet");
         System.out.println("PASS crash report text");
     }
 }

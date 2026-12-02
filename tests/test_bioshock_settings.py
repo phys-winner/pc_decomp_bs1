@@ -195,7 +195,7 @@ root.selectorPos=4;root.AcceptOrSelect();assert.deepEqual(calls.pop(),['original
 root.selectorPos=5;root.AcceptOrSelect();assert.equal(root.PortPage,2);root.PortShow(0);
 assert.equal(root.PortEntry.Caption,'Сенсорное управление...');assert.equal(root.PortPage,0);
 root.PortEnterFromFooter();assert.equal(root.PortPage,2);assert.equal(root.SingleTab0._visible,false);
-assert.deepEqual(Array.from(root.PortKeys),['touchSensitivity','touchAcceleration','touchInvertY','touchGyro','touchGyroSensitivity','touchVitals',
+assert.deepEqual(Array.from(root.PortKeys),['touchSensitivity','touchAcceleration','touchInvertY','touchGyro','touchGyroSensitivity','touchFireLook',
     'touchScale','touchOpacity','touchLeftHanded','touchMore','editLayout','resetLayout']);
 assert.equal(root.maxSelections,13);root.UIHighlightUp();assert.equal(root.selectorPos,12);
 for(let i=1;i<=13;i++){root.UIHighlightDown();assert.equal(root.selectorPos,(12+i)%13);}
@@ -229,10 +229,10 @@ for(const value of [2,'2','2.0']){
     root.PortSet('touchGyro',value);assert.equal(root.PortCaption('touchGyro'),'Гироскоп: Всегда');
 }
 root.PortSet('touchScale','1.2');assert.equal(root.PortPanel.Row6.Slider.Caption,'Размер: 120%');
-root.PortSet('touchVitals','1');assert.equal(root.PortPanel.Row5.Value.Caption,'Шкала здоровья: Вкл.');
+root.PortSet('touchFireLook','1');assert.equal(root.PortPanel.Row5.Value.Caption,'Обзор кнопкой огня: Вкл.');
 root.PortSet('touchMore','0');assert.equal(root.PortPanel.Row9.Value.Caption,'Кнопка Еще: Выкл.');
 root.PortAdjust(9,1);assert.deepEqual(calls.slice(-2)[0],['PortSettings','touchMore=1']);
-root.PortAdjust(5,1);assert.deepEqual(calls.slice(-2)[0],['PortSettings','touchVitals=0']);
+root.PortAdjust(5,1);assert.deepEqual(calls.slice(-2)[0],['PortSettings','touchFireLook=0']);
 root.bInMainMenu=true;
 let n=calls.length;root.PortAdjust(10,1);assert.equal(calls.length,n);assert(root.PortStatus.includes('Войдите'));
 root.bInMainMenu=false;root.PortAdjust(10,1);assert.deepEqual(calls.slice(-2),[['PortSettings','editLayout=1'],['ResumeSelected']]);
@@ -265,7 +265,11 @@ root.PortSet('mouseRaw','0');assert.equal(root.PortCaption('mouseRaw'),'Мышь
 root.PortAdjust(3,-1);assert.deepEqual(calls.slice(-2)[0],['PortSettings','mouseRaw=1']);
 root.PortSet('cheats','0');root.PortAdjust(4,1);assert.deepEqual(calls.slice(-2)[0],['PortSettings','cheats=1']);
 root.PortRussian=false;assert.equal(root.PortCaption('physicsRate'),'Physics: 60 Hz');root.PortRussian=true;
-root.PortShow(4);assert.deepEqual(Array.from(root.PortKeys),['touchScheme','touchWeaponBar','touchPrompts','touchUse','iosUiScale','haptic','hapticStrength','touchAimAssist','reloadDoubleTap','reloadRadial']);
+root.PortShow(4);assert.deepEqual(Array.from(root.PortKeys),['touchScheme','touchWeaponBar','touchPrompts','touchUse','iosUiScale','haptic','hapticStrength','touchAimAssist','reloadDoubleTap','reloadRadial','touchVitals','padAimAssist']);
+assert.equal(root.PortPanel.Row10._visible,true);assert.equal(root.PortPanel.Row10._x,870);assert.equal(root.PortPanel.Row10._y,536);
+assert.equal(root.PortPanel.Row11._y,592);
+root.PortSet('touchVitals','1');assert.equal(root.PortPanel.Row10.Value.Caption,'Шкала здоровья: Вкл.');
+root.PortAdjust(10,1);assert.deepEqual(calls.slice(-2)[0],['PortSettings','touchVitals=0']);
 root.PortSet('reloadDoubleTap','0');assert(root.PortCaption('reloadDoubleTap').endsWith('Выкл.'));
 root.PortAdjust(8,1);assert.deepEqual(calls.slice(-2)[0],['PortSettings','reloadDoubleTap=1']);
 root.PortSet('reloadRadial','0');assert(root.PortCaption('reloadRadial').endsWith('Выкл.'));
@@ -283,12 +287,17 @@ root.PortValues.touchScheme=undefined;assert.equal(root.PortCaption('touchScheme
 root.PortSet('iosUiScale','1');assert.equal(root.PortCaption('iosUiScale'),'Масштаб интерфейса iOS: 100%');
 root.PortSet('haptic','1');assert.equal(root.PortCaption('haptic'),'Вибрация: Вкл.');
 root.PortSet('hapticStrength','0.5');assert.equal(root.PortCaption('hapticStrength'),'Сила вибрации: 50%');
+root.PortSet('padAimAssist','1');assert.equal(root.PortCaption('padAimAssist'),'Помощь прицела (геймпад): Вкл.');
+root.PortAdjust(11,1);assert.deepEqual(calls.slice(-2)[0],['PortSettings','padAimAssist=0']);
 root.PortSet('touchAimAssist','0');assert.equal(root.PortCaption('touchAimAssist'),'Помощь в прицеливании: Выкл.');
 assert.equal(root.PortCaption('touchVitals')==='Шкала здоровья: ...'||root.PortCaption('touchVitals').indexOf('Шкала здоровья')===0,true);
 root.PortRussian=false;
 assert.equal(root.PortCaption('iosUiScale'),'iOS interface scale: 100%');
 assert.equal(root.PortCaption('haptic'),'Vibration: On');
 assert.equal(root.PortCaption('touchAimAssist'),'Touch aim assist: Off');
+root.PortSet('padAimAssist','0');assert.equal(root.PortCaption('padAimAssist'),'Gamepad aim assist: Off');
+root.PortSet('touchFireLook','1');assert.equal(root.PortCaption('touchFireLook'),'Look with Fire: On');
+root.PortSet('touchFireLook','0');assert.equal(root.PortCaption('touchFireLook'),'Look with Fire: Off');
 root.PortRussian=true;
 root.PortShow(1);assert.deepEqual(Array.from(root.PortChoices('renderScale')),['50','60','70','80','90','100']);
 root.PortSet('renderScale','50');root.PortAdjust(4,1);assert.deepEqual(calls.pop(),['PortSettings','renderScale=60']);

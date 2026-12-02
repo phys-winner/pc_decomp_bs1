@@ -1,5 +1,6 @@
 package org.bioshock.port;
 
+import android.app.ApplicationExitInfo;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -27,7 +28,7 @@ import java.util.Locale;
  *  android/app/CrashReport.java. The game names its session log here (SessionLog.begin) and records a stop it
  *  made on purpose (a clean exit, a renderer failure the launcher handles); the watcher reads both. */
 final class CrashReport {
-    static final String EXTRA_WATCHED = "crash.watched", EXTRA_LANGUAGE = "crash.language", EXTRA_EXIT_CODE = "crash.exitCode";
+    static final String EXTRA_STARTED = "crash.started", EXTRA_WATCHED = "crash.watched", EXTRA_LANGUAGE = "crash.language", EXTRA_EXIT_CODE = "crash.exitCode";
     private static final String SESSION_LOG = "crash-session-log.txt", PLANNED_STOP = "crash-planned-stop.txt";
 
     private CrashReport() { }
@@ -53,13 +54,85 @@ final class CrashReport {
         }
     }
 
+    private static long watchedToken;
+    private static boolean startRecorded;
+    private static final String START_BOUND = "crash-game-start.txt";
+
+    /** Once per process, before native loading, including unwatched/monitoring-disabled starts.
+     * Keep the FIRST subsequent start until the watcher retires its session; later starts cannot move it. */
+    static synchronized void recordGameStart(Context context, long token) {
+        if (startRecorded) return;
+        startRecorded = true;
+        watchedToken = token;
+        File bound = new File(context.getFilesDir(), START_BOUND);
+        try {
+            String[] old = tail(bound, 128).trim().split("\\n");
+            long previous = old.length == 2 ? Long.parseLong(old[0]) : 0;
+            if (token > 0 && token != previous) write(bound, token + "\n0\n");
+            else if (previous > 0 && Long.parseLong(old[1]) == 0)
+                write(bound, previous + "\n" + System.currentTimeMillis() + "\n");
+        } catch (IOException | NumberFormatException error) {
+            Log.w("BioShock", "crash game start: " + error);
+        }
+    }
+
+    static long nextGameStart(Context context, long token) {
+        try {
+            String[] parts = tail(new File(context.getFilesDir(), START_BOUND), 128).trim().split("\\n");
+            if (parts.length == 2 && Long.parseLong(parts[0]) == token) {
+                long next = Long.parseLong(parts[1]);
+                if (next > 0) return next;
+            }
+        } catch (IOException | NumberFormatException ignored) { }
+        return Long.MAX_VALUE;
+    }
+
+    private static String firstLine(File file) throws IOException {
+        String prefix = head(file, 4096);
+        int end = prefix.indexOf('\n');
+        return end < 0 ? "" : prefix.substring(0, end);
+    }
+
+    /** Strict watcher lookup: legacy pointers have no identity and are deliberately rejected.
+     * Rotation changes a path, but never the first header of that log. */
+    static File sessionLog(Context context, long token, boolean exact) {
+        try {
+            String[] parts = tail(new File(context.getFilesDir(), SESSION_LOG), 8192).split("\\n");
+            if (parts.length != 3 || Long.parseLong(parts[0]) != token || !parts[2].startsWith("[session] ")) return null;
+            File current = new File(parts[1]);
+            for (String name : new String[]{"bioshock.log", "bioshock.1.log", "bioshock.2.log"}) {
+                File candidate = new File(current.getParentFile(), name);
+                if (parts[2].equals(firstLine(candidate))) return candidate;
+            }
+        } catch (IOException | NumberFormatException ignored) { }
+        return null;
+    }
+
+    static String sessionTimes(long start, long ended, boolean late, boolean ru) {
+        java.text.SimpleDateFormat format = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss XXX", Locale.ROOT);
+        String text = (ru ? "Сеанс начат: " : "Session started: ") + format.format(new java.util.Date(start));
+        if (ended > 0) text += "\n" + (ru ? "Процесс завершён: " : "Process ended: ") + format.format(new java.util.Date(ended));
+        if (late) text += "\n" + (ru ? "Отчёт показан при следующем запуске." : "Reported on the next start.");
+        return text;
+    }
+
     /** Game process: the session's bioshock.log, for the watcher (both processes share the private files). */
     static void rememberSessionLog(Context context, File log) {
-        try { write(new File(context.getFilesDir(), SESSION_LOG), log.getAbsolutePath()); }
+        try {
+            // The two-argument API also supports callers without a watcher (legacy tooling).
+            String value = log.getAbsolutePath();
+            if (watchedToken > 0) {
+                // A recents restore carries the old intent token. Never replace that token's original log identity.
+                String[] previous = tail(new File(context.getFilesDir(), SESSION_LOG), 8192).split("\\n");
+                if (previous.length == 3 && previous[0].equals(Long.toString(watchedToken))) return;
+                value = watchedToken + "\n" + value + "\n" + firstLine(log) + "\n";
+            }
+            write(new File(context.getFilesDir(), SESSION_LOG), value);
+        }
         catch (IOException error) { Log.w("BioShock", "crash session log: " + error); }
     }
 
-    /** The log the game named after the watcher started it, or null (an older session's log is not this crash's). */
+    /** Legacy lower-bound lookup for callers without a watcher token. The watcher MUST use the strict overload. */
     static File sessionLog(Context context, long since) {
         File pointer = new File(context.getFilesDir(), SESSION_LOG);
         if (pointer.lastModified() < since) return null;
@@ -417,6 +490,29 @@ final class CrashReport {
             Log.w("BioShock", "Cannot copy crash report", error);
             return false;
         }
+    }
+
+    /** The watcher stays quiet for this exit. A fault already named by the session log, or a non-zero
+     *  exit code, still shows the dialog. reason -1 means Android recorded no exit info. */
+    static boolean quietExit(String logReason, int exitCode, int reason, int status, String description) {
+        if (logReason != null || exitCode != 0) return false;
+        if (reason < 0) return false;
+        return reason == ApplicationExitInfo.REASON_USER_REQUESTED
+            || reason == ApplicationExitInfo.REASON_USER_STOPPED
+            || reason == ApplicationExitInfo.REASON_PACKAGE_UPDATED
+            || reason == ApplicationExitInfo.REASON_PACKAGE_STATE_CHANGE
+            || (reason == ApplicationExitInfo.REASON_EXIT_SELF && status == 0)
+            || userRemovedTask(reason, status, description);
+    }
+
+    /** REASON_OTHER with status 0 whose description says the user removed the task from recents.
+     *  MIUI/HyperOS writes "SwipeUpClean"; AOSP writes "remove task" (getDescription may prefix
+     *  "[REMOVE TASK]") or "remove-by-pid". A hyphen is the same phrase. Any other REASON_OTHER
+     *  text still reports. */
+    static boolean userRemovedTask(int reason, int status, String description) {
+        if (reason != ApplicationExitInfo.REASON_OTHER || status != 0 || description == null) return false;
+        String text = description.toLowerCase(Locale.ROOT).replace('-', ' ');
+        return text.contains("swipeupclean") || text.contains("remove task") || text.contains("remove by pid");
     }
 
     static String exitReason(int reason, int status, String description, boolean russian) {

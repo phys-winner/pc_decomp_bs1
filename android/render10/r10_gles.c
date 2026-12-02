@@ -1440,6 +1440,17 @@ static struct {
     int started;
 } gl_warm;
 
+static uint32_t gl_warm_done, gl_warm_total;
+static int gl_warm_running;
+
+static int gles_warm_progress(uint32_t *done, uint32_t *total)
+{
+    int running = __atomic_load_n(&gl_warm_running, __ATOMIC_ACQUIRE);
+    *total = __atomic_load_n(&gl_warm_total, __ATOMIC_RELAXED);
+    *done = __atomic_load_n(&gl_warm_done, __ATOMIC_RELAXED);
+    return running && *done < *total;
+}
+
 static void *gl_warm_worker(void *arg)
 {
     (void)arg;
@@ -1456,12 +1467,14 @@ static void *gl_warm_worker(void *arg)
         if (context != EGL_NO_CONTEXT) eglDestroyContext(egl_display, context);
         free(gl_warm.pairs);
         gl_warm.pairs = NULL;
+        __atomic_store_n(&gl_warm_running, 0, __ATOMIC_RELEASE);
         return NULL;
     }
     uint32_t stage_count = 2 * r10_shaderlib_count(), live = 0, made = 0, present = 0, failed = 0, i = 0;
     GLuint *stages = calloc(stage_count, sizeof *stages);
     GLuint null_fs[] = { compile_null_fragment(0), clip_fragment_test ? compile_null_fragment(1) : 0 };
-    for (; stages && i < gl_warm.count && !__atomic_load_n(&gl_warm.stop, __ATOMIC_ACQUIRE); ++i) {
+    for (; stages && i < gl_warm.count && !__atomic_load_n(&gl_warm.stop, __ATOMIC_ACQUIRE);
+            ++i, __atomic_add_fetch(&gl_warm_done, 1, __ATOMIC_RELAXED)) {
         r10_warm_pair pair = gl_warm.pairs[i];
         char path[1280];
         const char *cache = program_cache_path(path, pair.vs, pair.ps);
@@ -1491,6 +1504,7 @@ static void *gl_warm_worker(void *arg)
             made, present, failed, gl_warm.count, (r10_now_ns() - start) / 1e9, i < gl_warm.count ? " (stopped)" : "");
     free(gl_warm.pairs);
     gl_warm.pairs = NULL;
+    __atomic_store_n(&gl_warm_running, 0, __ATOMIC_RELEASE);
     return NULL;
 }
 
@@ -1498,6 +1512,7 @@ static void *gl_warm_worker(void *arg)
 static void gl_warm_stop(void)
 {
     if (!gl_warm.started) return;
+    __atomic_store_n(&gl_warm_running, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&gl_warm.stop, 1, __ATOMIC_RELEASE);
     pthread_join(gl_warm.thread, NULL);
     gl_warm.started = 0;
@@ -1554,8 +1569,14 @@ static void warm_programs(void)
     if (background && (gl_warm.pairs = malloc((size_t)seed.pair_count * sizeof *gl_warm.pairs))) {
         memcpy(gl_warm.pairs, seed.pairs, (size_t)seed.pair_count * sizeof *gl_warm.pairs);
         gl_warm.count = seed.pair_count;
+        __atomic_store_n(&gl_warm_done, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&gl_warm_total, gl_warm.count, __ATOMIC_RELAXED);
+        __atomic_store_n(&gl_warm_running, 1, __ATOMIC_RELEASE);
         gl_warm.started = !pthread_create(&gl_warm.thread, NULL, gl_warm_worker, NULL);
-        if (!gl_warm.started) { free(gl_warm.pairs); gl_warm.pairs = NULL; }
+        if (!gl_warm.started) {
+            __atomic_store_n(&gl_warm_running, 0, __ATOMIC_RELEASE);
+            free(gl_warm.pairs); gl_warm.pairs = NULL;
+        }
         else R10_LOG("GLES: saving program binaries of %u recorded pairs in the background", gl_warm.count);
     }
     r10_shaderlib_warmup_release();
@@ -2526,5 +2547,5 @@ r10_backend r10_gles_backend = {
     gles_shader_destroy, gles_layout_destroy, gles_state_destroy, gles_clear_rtv, gles_clear_dsv, gles_draw,
     gles_query_create, gles_query_destroy, gles_query_begin, gles_query_end, gles_query_poll, gles_flush, gles_present,
     gles_read_region, gles_upscale,
-    format_usable, 0, gles_resource_store,
+    format_usable, 0, gles_resource_store, NULL, NULL, gles_warm_progress,
 };

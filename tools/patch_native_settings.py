@@ -428,13 +428,13 @@ def build(output):
             added.append(node)
             return ident
 
-        def native_button(caption, release, rollover, width=250, height=60, focus=False, rollout=None):
+        def native_button(caption, release, rollover, width=250, height=60, focus=False, rollout=None, background_y=0):
             hit = button(release, rollover, rollout)
             field = text(caption, width)
-            children = [place(hit, 1, -3.5 * width / 257, .5 * height / 33, sx=width / 257, sy=height / 33),
+            children = [place(hit, 1, -3.5 * width / 257, .5 * height / 33 + background_y, sx=width / 257, sy=height / 33),
                         place(field, 2, -width / 2, -9)]
             if focus:
-                children.insert(0, place(focus_skin, 0, name="Focus", sx=width / 256, sy=height / 32))
+                children.insert(0, place(focus_skin, 0, y=background_y, name="Focus", sx=width / 256, sy=height / 32))
             return sprite(children)
 
         # Original sprite 258 is a text label; the APPLY hover shape is the actual focus skin.
@@ -477,14 +477,16 @@ def build(output):
         def label(width):
             return sprite([place(text("Caption", width), 1, -width / 2, -9)])
 
+        # Footer origins stay at 688; 32px skins centered at 700 clear Status (bottom 682).
+        # Labels keep their original placement; only artwork/focus/hit rectangles move.
         back_button = native_button("Caption", "_root.CancelOrExit();", "_root.PortFocus(_root.PortKeys.length,36);",
-                                    focus=True, rollout="_root.PortBlur(36);")
+                                    height=32, background_y=12, focus=True, rollout="_root.PortBlur(36);")
         movement_button = native_button("Caption", "_root.PortOpenMovement();", "_root.PortMovementFocus();",
-                                        focus=True, rollout="_root.PortBlur(37);")
+                                        height=32, background_y=12, focus=True, rollout="_root.PortBlur(37);")
         panel = sprite([place(text("Header", 800), 1, 240, 210),
                         place(label(400), 2, 410, 272, "ColumnLeft"), place(label(400), 3, 870, 272, "ColumnRight"),
                         *rows,
-                        place(text("Status", 900, 30), 30, 190, 624),
+                        place(text("Status", 900, 30), 30, 190, 652),
                         place(back_button, 31, 640, 688, "Back"),
                         place(movement_button, 32, 960, 688, "Movement")])
         # Each section's own entry, in the free slot right of its original buttons.

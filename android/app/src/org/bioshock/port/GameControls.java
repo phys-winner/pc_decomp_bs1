@@ -79,6 +79,7 @@ final class GameControls extends View implements SensorEventListener {
         CONTEXT_CINEMATIC=1<<12,CONTEXT_VITALS=1<<13,CONTEXT_MOVEMENT_ONLY=1<<14,CONTEXT_FIRING=1<<15;
     private static final long CENTER_HOLD_MS=400;
     private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final ShaderProgress shaderProgress=new ShaderProgress();
     private final Rect safe=new Rect(),cutoutSafe=new Rect();
     private final InventoryBar inventoryBar=new InventoryBar();
     private int bottomGestureInset,stickVisibility=PortPreferences.STICK_TOUCHING;
@@ -105,7 +106,7 @@ final class GameControls extends View implements SensorEventListener {
     /** 0 hides the overlay, 1 port layout, 2 iPhone, 3 iPad. touchEnabled false hides buttons and keeps touch input. */
     private int touchScheme=1;
     private float iosUiScale=1f,hapticStrength=1f;
-    private boolean hapticOn=true,touchAimAssist;
+    private boolean hapticOn=true,touchAimAssist,fireLook=true;
     private float[] iosRects=new float[0];
     private final int[] iosIds={-1,-1,-1,-1,-1,-1,-1,-1},iosHits={-1,-1,-1,-1,-1,-1,-1,-1};
     private final boolean[] iosSwitchOnRelease=new boolean[8];
@@ -219,6 +220,7 @@ final class GameControls extends View implements SensorEventListener {
     private final Runnable contextPoll=new Runnable() {
         @Override public void run() {
             syncContext();applyPendingSettings();
+            if(shaderProgress.update(GameActivity.nativeShaderProgress(),SystemClock.uptimeMillis()))invalidate();
             if(!inventoryBarVisible())inventoryBar.hide();
             if(inventoryBar.open)refreshInventory();
             postDelayed(this,100);
@@ -341,12 +343,15 @@ final class GameControls extends View implements SensorEventListener {
         loadCustomLayout(p);
         GameActivity.nativeTouchOptions(touchEnabled,iosScheme()?4:touchPrompts?1:0);
         GameActivity.nativeTouchAim(touchAimAssist);
+        GameActivity.nativePadAim(p==null||p.getBoolean("padAimAssist",true));
         startRumble();
         input.configure(60*scale*dp,cameraCounts(sensitivity)/dp,
             p==null?1:clamp(p.getFloat("touchAltSensitivity",1),.1f,3),invertY);
         input.deadZone(deadZone);
         input.density(dp);
         input.acceleration(p==null||p.getBoolean("touchAcceleration",true));
+        fireLook=p==null||p.getBoolean("touchFireLook",true);
+        input.fireLook(fireLook);
         uiInput.configure(ViewConfiguration.get(getContext()).getScaledTouchSlop(),24*dp*uiScale);
         int observed=GameActivity.nativeTouchVehicle();
         authoritative=observed>=0;
@@ -900,6 +905,16 @@ final class GameControls extends View implements SensorEventListener {
         super.draw(canvas);
         if(!iosScheme())drawClassicStick(canvas);
         if(inventoryBarVisible())drawInventoryBar(canvas);
+        drawShaderProgress(canvas);
+    }
+    /** Shader compilation card: top-right, main and pause menus only (ShaderProgress decides). */
+    private void drawShaderProgress(Canvas canvas) {
+        long now=SystemClock.uptimeMillis();
+        if(!shaderProgress.visible(now))return;
+        shaderProgress.draw(canvas,dp,getWidth()-safe.right-14*dp,safe.top+14*dp,now,
+            text("Compiling shaders","Компиляция шейдеров"),text("Shaders ready","Шейдеры готовы"),
+            text("in background","в фоне"));
+        if(shaderProgress.animating(now))postInvalidateOnAnimation();
     }
 
     @Override protected void onDraw(Canvas canvas) {
@@ -2078,8 +2093,11 @@ final class GameControls extends View implements SensorEventListener {
         if(!playing||editing||!authoritative||!touchEnabled||!touchPrompts||(vehicleFlags&CONTEXT_CINEMATIC)!=0)return;
         long remaining=hintUntil-SystemClock.uptimeMillis();
         if(hintText!=null&&remaining>0){postDelayed(hintCheck,remaining+50);return;}
-        if((hintsSeen&HINT_LOOK)==0)offer(HINT_LOOK,"Drag on the right to look · hold Fire and drag to aim while shooting",
-            "Ведите пальцем справа — обзор · держите «Огонь» и ведите — стрельба с прицеливанием");
+        if((hintsSeen&HINT_LOOK)==0)offer(HINT_LOOK,fireLook?
+            "Drag on the right to look · hold Fire and drag to aim while shooting":
+            "Drag on the right to look · Fire shoots without turning the view",
+            fireLook?"Ведите пальцем справа — обзор · держите «Огонь» и ведите — стрельба с прицеливанием":
+            "Ведите пальцем справа — обзор · «Огонь» стреляет и не крутит камеру");
         else if(handsAllow(TouchLayout.WEAPON)&&(hintsSeen&HINT_WEAPON)==0)offer(HINT_WEAPON,reloadRadial?"Reload: tap · hold and drag to choose a weapon or plasmid":"Reload: tap · cycle: swipe",
             reloadRadial?"Перезарядка — касание · удерживайте и ведите, чтобы выбрать оружие или плазмид":"Перезарядка — касание · смена — смахивание");
         else if((weaponSlots&HANDS_HOLDING)!=0&&(hintsSeen&HINT_AMMO)==0)offer(HINT_AMMO,"Hold the ammo counter to switch ammo types",
@@ -2282,9 +2300,14 @@ final class GameControls extends View implements SensorEventListener {
     }
 
     // ------------------------------------------------------------------- gyro
+    /** Re-evaluate after a controller prompt or pause dialog releases the listener. */
+    void refreshGyro() { updateGyro(); }
     private void updateGyro() {
         if(input==null)return;
-        boolean active=focused&&isShown()&&playing&&!editing&&!pieOpen&&(vehicleFlags&CONTEXT_CINEMATIC)==0&&gyroWanted(gyroMode,
+        // View.isShown() is not a gyro gate. Connecting a controller hides the touch
+        // overlay and the prompt releases this listener; aim still follows the mode.
+        // Window focus, gameplay, the editor, the pie and cinematics still stop it.
+        boolean active=focused&&playing&&!editing&&!pieOpen&&(vehicleFlags&CONTEXT_CINEMATIC)==0&&gyroWanted(gyroMode,
             (input.held()&TouchInput.FIRE)!=0||(vehicleFlags&CONTEXT_FIRING)!=0,(vehicleFlags&CONTEXT_AIMING)!=0);
         if(active!=gyroActive) { sensorTime=0;gyroActive=active; }
         if(active&&gyro!=null&&!gyroListening)gyroListening=sensors.registerListener(this,gyro,SensorManager.SENSOR_DELAY_GAME);

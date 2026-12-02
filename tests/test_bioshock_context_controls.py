@@ -66,7 +66,7 @@ class Preferences {
     boolean getBoolean(String k,boolean d){return k.equals("touchEnabled")?enabled:disabled;}
     void put(String k,boolean v){if(k.equals("touchEnabled"))enabled=v;else if(k.equals("touchInputPromptDisabled"))disabled=v;else throw new AssertionError(k);}
 }
-class Controls {boolean ready=true;int releases,reloads;boolean canOfferInputPrompt(){return ready;}void release(){++releases;}void reloadSettings(){++reloads;}}
+class Controls {boolean ready=true;int releases,reloads,gyroRefreshes;boolean canOfferInputPrompt(){return ready;}void release(){++releases;}void reloadSettings(){++reloads;}void refreshGyro(){++gyroRefreshes;}}
 class AlertDialog {
     interface Click{void click(Object d,int which);}interface Dismiss{void dismiss(Object d);}
     Click positive,negative;Dismiss dismissed;boolean shown;CheckBox remember;
@@ -92,10 +92,10 @@ public class InputDialogCheck {
         a.gamepad.attached=true;a.controls.ready=false;a.updateControllerPrompt();
         assert !a.inputPrompted&&a.inputDialog==null;
         a.controls.ready=true;a.focused=false;a.offerTouchVisibility();assert !a.inputPrompted;
-        a.focused=true;a.offerTouchVisibility();assert a.paused&&a.inputDialog.shown&&a.controls.releases==1;
+        a.focused=true;a.offerTouchVisibility();assert a.paused&&a.inputDialog.shown&&a.controls.releases==1&&a.controls.gyroRefreshes==0;
         AlertDialog first=a.inputDialog;a.offerTouchVisibility();assert a.inputDialog==first;
         first.negative.click(first,0);first.dismiss();a.offerTouchVisibility();
-        assert a.portPreferences.enabled&&a.saves==0&&!a.paused&&a.inputDialog==null;
+        assert a.portPreferences.enabled&&a.saves==0&&!a.paused&&a.inputDialog==null&&a.controls.gyroRefreshes==1;
         a.gamepad.attached=false;a.updateControllerPrompt();assert a.inputDialog==null;
         a.gamepad.attached=true;a.updateControllerPrompt();AlertDialog hide=a.inputDialog;
         hide.positive.click(hide,1);hide.dismiss();assert !a.portPreferences.enabled&&a.controls.reloads==1&&a.saves==1;
@@ -108,8 +108,9 @@ public class InputDialogCheck {
         a.gamepad.attached=true;a.updateControllerPrompt();assert a.inputDialog==null;
         a.portPreferences.disabled=false;a.gamepad.attached=false;a.updateControllerPrompt();
         a.gamepad.attached=true;a.updateControllerPrompt();assert a.inputDialog!=null;
-        a.activityResumed=false;a.inputDialog.dismiss();assert a.paused;
-        System.out.println("PASS controller prompt, keep visible/hidden, hide/show, opt out, lifecycle");
+        int resumed=a.controls.gyroRefreshes;
+        a.activityResumed=false;a.inputDialog.dismiss();assert a.paused&&a.controls.gyroRefreshes==resumed;
+        System.out.println("PASS controller prompt, keep visible/hidden, hide/show, opt out, lifecycle, gyro resumes only when unpaused");
     }
 }
 '''.replace("/* METHODS */", methods)

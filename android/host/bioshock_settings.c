@@ -27,9 +27,9 @@ static uint64_t settings_deadline;
 static const char *setting_keys[] = {
     "fpsChoices", "renderer", "fpsLimit", "mobileShaders", "hdr", "touchSensitivity", "touchScale", "touchOpacity",
     "touchLeftHanded", "touchInvertY", "touchGyro", "touchGyroSensitivity", "touchMore", "touchVitals", "uiScale",
-    "touchAltSensitivity", "touchAcceleration", "touchEnabled", "touchUse", "touchPrompts", "renderScale", "upscaler",
+    "touchAltSensitivity", "touchAcceleration", "touchFireLook", "touchEnabled", "touchUse", "touchPrompts", "renderScale", "upscaler",
     "anisotropy", "playerFov", "weaponFov", "physicsRate", "fixScrounger", "cutsceneFps", "mouseRaw",
-    "touchScheme", "iosUiScale", "haptic", "hapticStrength", "touchAimAssist", "touchWeaponBar", "renderResolutions",
+    "touchScheme", "iosUiScale", "haptic", "hapticStrength", "touchAimAssist", "padAimAssist", "touchWeaponBar", "renderResolutions",
     "cheats", "reloadDoubleTap", "reloadRadial", "touchStickDeadZone", "touchStickVisibility", "touchStaticStick",
     "resetLayout", "editLayout"
 };

@@ -13,8 +13,9 @@ ROOT = Path(__file__).resolve().parents[1]
 class BioshockTouchTest(unittest.TestCase):
     def test_original_ui_queue_and_consumed_position(self):
         env, linker = environment("x64")
-        out = ROOT / "build/android-tests"
-        out.mkdir(parents=True, exist_ok=True)
+        scratch = tempfile.TemporaryDirectory(prefix="bioshock-android-tests-")
+        self.addCleanup(scratch.cleanup)
+        out = Path(scratch.name)
         with tempfile.TemporaryDirectory(prefix="bioshock-ui-queue-") as temporary:
             obj = Path(temporary) / "ui.obj"
             exe = Path(temporary) / "ui.exe"
@@ -67,7 +68,7 @@ uint32_t void_call_guest_this(uint32_t address,uint32_t self,int nargs,const uin
             flags = ["--target=aarch64-linux-android29", "-O2", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                      "-fno-strict-aliasing", "-fwrapv", "-DRECOMP_X87_WINDOW",
                      "-Iandroid/runtime", "-Iandroid/host", "-Igenerated"]
-            subprocess.run([str(compiler), *flags, "-c", "android/host/bioshock_touch.c",
+            subprocess.run([str(compiler), *flags, "-DUT3_ANDROID_APP", "-c", "android/host/bioshock_touch.c",
                             "-o", str(out / "bioshock_touch.o")], cwd=ROOT, check=True)
             subprocess.run([str(compiler), *flags, "tests/test_bioshock_touch.c", "-lm",
                             "-o", str(out / "test-bioshock-touch")], cwd=ROOT, check=True)

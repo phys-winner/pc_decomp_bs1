@@ -98,6 +98,135 @@ class AndroidActivityTest(unittest.TestCase):
             subprocess.run([java / "javac.exe", "--release", "8", "-encoding", "UTF-8", "-d", temporary, path], check=True)
             subprocess.run([java / "java.exe", "-ea", "-cp", temporary, name], check=True)
 
+    def test_settings_and_display_callbacks_after_destroy(self):
+        source = ACTIVITY.read_text(encoding="utf-8")
+        methods = "\n".join(touch_checks.TouchControlsTest._method(source, signature) for signature in (
+            "void savePortSettings(", "private void applyFrameRate()", "private void refreshPortSettings()",
+            "@Override protected void onDestroy()"))
+        program = r'''
+import java.io.*;
+import java.util.*;
+import java.util.concurrent.*;
+class Base { protected void onDestroy() { } }
+public class LifecycleCheck extends Base {
+    static LifecycleCheck currentActivity;
+    final ExecutorService settingsIO = Executors.newSingleThreadExecutor();
+    final Handler handler = new Handler();
+    final Runnable progress = () -> {};
+    final Runnable frameRateUpdate = this::applyFrameRate;
+    final Preferences portPreferences = new Preferences();
+    final Controls controls = new Controls();
+    final Status status = new Status();
+    final DisplayManager displayManager = new DisplayManager();
+    final Object displayListener = new Object();
+    final Overlay fpsOverlay = new Overlay();
+    final Window window = new Window();
+    final GameSurface gameSurface = null;
+    boolean settingsRefreshPending, surfaceReady;
+    int displayReads, frameRequests;
+    boolean isFinishing() { return false; }
+    Display gameDisplay() { displayReads++; return new Display(); }
+    float fpsLimit() { return 60; }
+    float selectedFps() { return 60; }
+    boolean preferHighRefresh() { return false; }
+    Display.Mode displayModeForFps(Display display, float cap, boolean high) { return new Display.Mode(); }
+    Window getWindow() { return window; }
+    void nativeFrameRate(float fps) { frameRequests++; }
+    static class Build { static class VERSION { static final int SDK_INT = 37; } }
+    static class Display {
+        static class Mode { float getRefreshRate() { return 60; } int getModeId() { return 1; } }
+    }
+    static class WindowManager {
+        static class LayoutParams { int preferredDisplayModeId; float preferredRefreshRate; }
+    }
+    static class Window {
+        WindowManager.LayoutParams getAttributes() { return new WindowManager.LayoutParams(); }
+        void setAttributes(WindowManager.LayoutParams p) { }
+    }
+    static class Surface {
+        static final int FRAME_RATE_COMPATIBILITY_DEFAULT = 0;
+        void setFrameRate(float fps, int compatibility) { }
+    }
+    static class GameSurface {
+        GameSurface getHolder() { return this; } Surface getSurface() { return new Surface(); }
+    }
+    static class DisplayManager { void unregisterDisplayListener(Object listener) { } }
+    static class Overlay { void stop() { } }
+    static class Controls {
+        int reloads, edits;
+        void requestSettingsReload() { reloads++; }
+        void requestLayoutEditor() { edits++; }
+    }
+    static class Status { int errors; void setText(String message) { errors++; } }
+    static class Toast {
+        static final int LENGTH_LONG = 1;
+        static int shown;
+        static Toast makeText(Object context, String message, int length) { return new Toast(); }
+        void show() { shown++; }
+    }
+    static class Handler {
+        final Queue<Runnable> queue = new ConcurrentLinkedQueue<>();
+        boolean post(Runnable action) { return queue.add(action); }
+        void removeCallbacks(Runnable action) { queue.remove(action); }
+        void removeCallbacksAndMessages(Object token) { queue.clear(); }
+        void drain() { Runnable action; while ((action = queue.poll()) != null) action.run(); }
+    }
+    static class Preferences {
+        int saves, reloads;
+        boolean fail;
+        void save() throws IOException { saves++; if (fail) throw new IOException("save"); }
+        boolean reloadIfChanged() throws IOException { reloads++; if (fail) throw new IOException("read"); return true; }
+        int getInt(String key, int fallback) { return key.equals("layoutRevision") ? 1 : 0; }
+        void put(String key, int value) { }
+    }
+''' + methods + r'''
+    public static void main(String[] args) throws Exception {
+        for (boolean fail : new boolean[]{false, true}) {
+            LifecycleCheck activity = new LifecycleCheck();
+            currentActivity = activity;
+            int[] completed = {0};
+            activity.applyFrameRate();
+            activity.savePortSettings(() -> completed[0]++);
+            activity.settingsIO.submit(() -> {}).get(5, TimeUnit.SECONDS);
+            activity.handler.drain();
+            assert activity.frameRequests == 1 && completed[0] == 1;
+
+            CountDownLatch blocked = new CountDownLatch(1), release = new CountDownLatch(1);
+            activity.settingsIO.execute(() -> {
+                blocked.countDown();
+                try { if (!release.await(5, TimeUnit.SECONDS)) throw new AssertionError("timeout"); }
+                catch (InterruptedException error) { throw new AssertionError(error); }
+            });
+            assert blocked.await(5, TimeUnit.SECONDS);
+            activity.portPreferences.fail = fail;
+            activity.savePortSettings(() -> completed[0]++);
+            activity.refreshPortSettings();
+            int[] lifecycleCallbacks = {0};
+            activity.handler.post(activity.frameRateUpdate);
+            activity.handler.post(() -> lifecycleCallbacks[0]++);
+            activity.onDestroy();
+            boolean callbacksCleared = !activity.handler.queue.contains(activity.frameRateUpdate);
+            release.countDown();
+            assert activity.settingsIO.awaitTermination(5, TimeUnit.SECONDS);
+            assert activity.portPreferences.saves == (fail ? 3 : 4) : "accepted saves were lost";
+            assert activity.portPreferences.reloads == 1;
+            activity.handler.drain();
+            activity.applyFrameRate();
+            activity.savePortSettings(null);
+            activity.refreshPortSettings();
+            assert activity.displayReads == 1 && activity.frameRequests == 1 : "late display request";
+            assert completed[0] == 1 && activity.controls.reloads == 0 && activity.controls.edits == 0;
+            assert Toast.shown == 0 && activity.status.errors == 0 : "UI callback after destroy";
+            assert !activity.settingsRefreshPending;
+            assert callbacksCleared : "queued display callback survived teardown";
+            assert lifecycleCallbacks[0] == 1 : "unrelated lifecycle callback was cancelled";
+        }
+        System.out.println("PASS late display/settings callbacks, queued save drain and late I/O errors after destroy");
+    }
+}
+'''
+        self.compile_and_run("LifecycleCheck", program)
+
     def test_window_and_predictive_back_registration(self):
         source = ACTIVITY.read_text(encoding="utf-8")
         for required in (

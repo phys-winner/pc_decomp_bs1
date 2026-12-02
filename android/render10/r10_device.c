@@ -13,6 +13,15 @@
 #include <time.h>
 
 r10_device *r10_dev;
+/* Published before init; never dereference the device from the Android UI thread. */
+static const r10_backend *progress_backend;
+
+int r10_shader_warm_progress(uint32_t *done, uint32_t *total)
+{
+    const r10_backend *be = __atomic_load_n(&progress_backend, __ATOMIC_ACQUIRE);
+    *done = *total = 0;
+    return be && be->warm_progress ? be->warm_progress(done, total) : 0;
+}
 
 const char *r10_backend_name(void)
 {
@@ -1152,6 +1161,7 @@ uint32_t r10_device_create(uint32_t adapter, r10_device **out)
     r10_device *d = (r10_device *)calloc(1, sizeof *d);
     stream_flags(d);
     d->be = choose_backend();
+    __atomic_store_n(&progress_backend, d->be, __ATOMIC_RELEASE);
     r10_dev = d;
     d->st.sample_mask = 0xFFFFFFFFu;
     for (int i = 0; i < 4; ++i) d->st.blend_factor[i] = 1.0f;

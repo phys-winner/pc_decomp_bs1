@@ -253,6 +253,33 @@ int main(void)
     assert(pad_set(1,1,0x2000,0,0,0,0,0,0) && void_input_pad_menu(1)==0x2000);
     assert(void_input_pad_prompt()==3 && !void_input_pad_menu(0));
     assert(void_input_touch_pad(0,pad) && !(pad[5] & 0x20));
+    /* Held controller state must survive gyro admission, including with the overlay hidden. */
+    assert(pad_set(1,0,0x1000,200,40,10000,-8000,0,0));
+    assert(void_input_pad_firing() && void_input_pad_prompt()==2);
+    int32_t gyro_dx,gyro_dy,gyro_dz;uint8_t gyro_buttons_mouse[8];
+    for(int drain=0;drain<8;++drain){
+        void_input_mouse_snapshot(&gyro_dx,&gyro_dy,&gyro_dz,gyro_buttons_mouse);
+        if(!gyro_dx&&!gyro_dy&&!gyro_dz)break;
+    }
+    assert(touch_gyro_submit(0,0,10,-4,0,touch_cursor_context));
+    assert(void_input_pad_firing() && void_input_pad_prompt()==2 && !void_input_touch_pc_mouse());
+    void_input_mouse_snapshot(&gyro_dx,&gyro_dy,&gyro_dz,gyro_buttons_mouse);
+    assert(!gyro_dx && !gyro_dy && !gyro_dz);
+    assert(void_input_touch_pad(0,pad));
+    uint16_t gyro_buttons;int16_t gyro_lx,gyro_ly,gyro_rx,gyro_ry;
+    memcpy(&gyro_buttons,pad+4,2);
+    memcpy(&gyro_lx,pad+8,2);memcpy(&gyro_ly,pad+10,2);
+    memcpy(&gyro_rx,pad+12,2);memcpy(&gyro_ry,pad+14,2);
+    assert((gyro_buttons&0x1000) && gyro_lx==10000 && gyro_ly==-8000 && gyro_rx>0 && gyro_ry>0);
+    assert(pad[6]==200 && pad[7]==40);
+    controls_enabled=0;touch_observe_game();
+    assert(void_input_pad_firing() && void_input_pad_prompt()==2);
+    assert(touch_gyro_submit(0,0,8,0,0,touch_cursor_context));
+    assert(!void_input_touch_pc_mouse());
+    assert(void_input_touch_pad(0,pad));
+    memcpy(&gyro_buttons,pad+4,2);memcpy(&gyro_lx,pad+8,2);memcpy(&gyro_rx,pad+12,2);
+    assert((gyro_buttons&0x1000) && gyro_lx==10000 && gyro_rx>0);
+    controls_enabled=1;touch_observe_game();
     assert(pad_set(0,0,0,0,0,0,0,0,0));
     publication[0]=2;++publication[1];touch_observe_game();
     assert(touch_submit(0,0,0,0,1,touch_cursor_context));

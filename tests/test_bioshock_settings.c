@@ -80,19 +80,22 @@ int main(void) {
     assert(context_calls==1 && !backend_calls && !original_calls);
     fs("PortTouchContext","0");assert(context_calls==2 && context_value==0);
     fs("ResumeSelected","");assert(original_calls==1 && !backend_calls && g_esp==STACK);
-    fs("PortSettings","refresh");assert(backend_calls==39 && guest_calls==42 && !active_allocations && !relayouts && hdr_wanted==0);
+    fs("PortSettings","refresh");assert(backend_calls==41 && guest_calls==44 && !active_allocations && !relayouts && hdr_wanted==0);
     assert(g_eax==0 && g_esp==STACK+4 && !strcmp(last_key,"reloadRadial"));
-    fs("PortSettings","renderer=gles");assert(backend_calls==40 && !strcmp(last_value,"gles") && !relayouts);
+    fs("PortSettings","renderer=gles");assert(backend_calls==42 && !strcmp(last_value,"gles") && !relayouts);
     fs("PortSettings","fpsChoices=60");fs("PortSettings","unknown=1");fs("PortSettings","renderer");
-    assert(backend_calls==40);
-    MEM32(MOVIE+268)=0;fs("PortSettings","renderer=gles");assert(backend_calls==40);setup();
-    fs("PortSettings","editLayout=1");assert(backend_calls==41 && !strcmp(last_key,"editLayout"));
-    fs("PortSettings","uiScale=1.2");assert(backend_calls==42 && relayouts==1 && !strcmp(last_value,"1.2"));
-    fs("PortSettings","touchMore=1");assert(backend_calls==43 && relayouts==1 && !strcmp(last_key,"touchMore"));
-    fs("PortSettings","hdr=1");assert(backend_calls==44 && hdr_wanted==1 && relayouts==1);
-    fs("PortSettings","hdr=0");assert(backend_calls==45 && hdr_wanted==0);
+    assert(backend_calls==42);
+    MEM32(MOVIE+268)=0;fs("PortSettings","renderer=gles");assert(backend_calls==42);setup();
+    fs("PortSettings","editLayout=1");assert(backend_calls==43 && !strcmp(last_key,"editLayout"));
+    fs("PortSettings","uiScale=1.2");assert(backend_calls==44 && relayouts==1 && !strcmp(last_value,"1.2"));
+    fs("PortSettings","touchMore=1");assert(backend_calls==45 && relayouts==1 && !strcmp(last_key,"touchMore"));
+    fs("PortSettings","hdr=1");assert(backend_calls==46 && hdr_wanted==1 && relayouts==1);
+    fs("PortSettings","hdr=0");assert(backend_calls==47 && hdr_wanted==0);
 
-    fs("PortSettings","reloadRadial=1");assert(backend_calls==46 && !strcmp(last_key,"reloadRadial") && !strcmp(last_value,"1"));
+    fs("PortSettings","reloadRadial=1");assert(backend_calls==48 && !strcmp(last_key,"reloadRadial") && !strcmp(last_value,"1"));
+    fs("PortSettings","touchFireLook=0");assert(backend_calls==49 && !strcmp(last_key,"touchFireLook") && !strcmp(last_value,"0"));
+
+    fs("PortSettings","padAimAssist=0");assert(backend_calls==50 && !strcmp(last_key,"padAimAssist") && !strcmp(last_value,"0"));
 
     void_regs expected;memset(&expected,0x36,sizeof expected);memcpy(&live,&expected,sizeof live);
     double saved[RECOMP_X87_SLOTS];int64_t integers[RECOMP_X87_SLOTS];

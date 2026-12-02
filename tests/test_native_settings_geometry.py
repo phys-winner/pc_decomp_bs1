@@ -1,9 +1,11 @@
 """Check original PausePC input geometry without rebuilding or changing the movie."""
 import copy
+import hashlib
 import json
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 
@@ -179,6 +181,80 @@ for(const [row,original,adjusted] of cases)for(const mainMenu of [false,true]){
                 self.assertEqual(lifted[frame], original[frame])
         with self.assertRaises(ValueError):
             native.lift_graphics_bottom_row(tags)
+
+    def test_built_status_field_clears_the_pause_caption_and_stays_above_back(self):
+        """The status string is a DefineEditText variable. Only the PlaceObject moves the field."""
+        scratch = tempfile.TemporaryDirectory(prefix="bioshock-settings-geometry-")
+        self.addCleanup(scratch.cleanup)
+        output = Path(scratch.name) / "native-settings-pause.swf"
+        receipt = native.build(output)
+        data = output.read_bytes()
+        self.assertEqual(hashlib.sha256(data).hexdigest(), receipt["sha256"])
+        self.assertGreater(len(data), 8)
+        machine = json.loads((Path.home() / ".agents/skills/adapt-arm32-game/machine_config.json").read_text())
+        java = machine["java_exe"]
+        ffdec = str(Path(machine["analyzers"]["ffdec_cli"]).with_suffix(".jar"))
+        with tempfile.TemporaryDirectory(prefix="status-geom-") as temporary:
+            xml_path = Path(temporary) / "pause.xml"
+            result = subprocess.run([java, "-Xmx512m", "-jar", ffdec, "-onerror", "abort", "-swf2xml", output, xml_path],
+                                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            root = ET.parse(xml_path).getroot()
+        fields = [node for node in root.iter("item") if node.get("type") == "DefineEditTextTag" and node.get("variableName") == "Status"]
+        self.assertEqual(len(fields), 1)
+        bounds = fields[0].find("bounds")
+        # FFDec stores a 2px font inset (Ymin -40 twips). The authored box is Ymax.
+        self.assertEqual(int(bounds.get("Ymin")), -40)
+        height = int(bounds.get("Ymax")) / 20
+        self.assertEqual(height, 30)
+        places = [node for node in root.iter("item") if node.get("type") == "PlaceObject2Tag" and node.get("characterId") == fields[0].get("characterID")]
+        self.assertEqual(len(places), 1)
+        status_y = int(places[0].find("matrix").get("translateY")) / 20
+        self.assertEqual(status_y, 652)
+        self.assertEqual(status_y + height, 682)
+        panel = None
+        for node in root.iter("item"):
+            if node.get("type") != "DefineSpriteTag":
+                continue
+            sub = node.find("subTags")
+            if sub is not None and places[0] in list(sub):
+                panel = sub
+                break
+        self.assertIsNotNone(panel)
+        def placed_y(name):
+            node = next(child for child in panel if child.get("name") == name)
+            return int(node.find("matrix").get("translateY")) / 20
+        row_bottom = max(placed_y("Row" + str(row)) for row in range(12)) + 56
+        back_y = placed_y("Back")
+        self.assertEqual(row_bottom, 648)
+        self.assertEqual(back_y, 688)
+        self.assertGreaterEqual(status_y, row_bottom + 4)
+        self.assertLessEqual(status_y + height, back_y - 6)
+        # Back._y is its origin, not its top: resolve the actual DefineShape bounds
+        # through BUTTONRECORD, nested sprite, skin and panel placement matrices.
+        tags = root.find("tags")
+        characters = {node.get("spriteId", node.get("buttonId", node.get("characterID", node.get("shapeId")))): node
+                      for node in tags if node.get("type", "").startswith("Define")}
+        for name in ("Back", "Movement"):
+            footer = next(child for child in panel if child.get("name") == name)
+            clip = characters[footer.get("characterId")].find("subTags")
+            backgrounds = copy.deepcopy(characters[footer.get("characterId")])
+            # Exclude the unchanged text label; retain all button states, hit area and focus skin.
+            backgrounds.find("subTags")[:] = [copy.deepcopy(child) for child in clip
+                                              if child.get("depth") in ("0", "1")]
+            geometry = dict(characters, **{footer.get("characterId"): backgrounds})
+            for hit_test in (False, True):
+                box = native.placed_bounds(footer, geometry, hit_test=hit_test)
+                self.assertGreaterEqual(box[1] / 20, status_y + height + 1.9, name)
+                self.assertLessEqual(box[3] / 20, 720, name)
+                self.assertAlmostEqual(box[1] / 20, 684, delta=0.05)
+                self.assertAlmostEqual(box[3] / 20, 716, delta=0.05)
+        # All twelve authored rows, including the aim-assist row, clear the actual
+        # Status field (including its 2px font inset), not just an assumed row height.
+        for row in range(12):
+            placement = next(child for child in panel if child.get("name") == "Row" + str(row))
+            self.assertLessEqual(native.placed_bounds(placement, characters)[3] / 20, status_y - 2)
+
 
 
 if __name__ == "__main__":

@@ -20,10 +20,12 @@ def read(path):
 class CrashWatchTest(unittest.TestCase):
     def test_manifest_runs_the_watcher_in_its_own_process(self):
         manifest = read(ROOT / "android/app/AndroidManifest.xml")
-        entry = re.search(r'<activity android:name="\.GameWatchActivity"[^>]*/>', manifest, re.S)
+        entry = re.search(
+            r'<activity android:name="(?:org\.bioshock\.port)?\.GameWatchActivity"[^>]*/>', manifest, re.S)
         self.assertIsNotNone(entry)
         self.assertIn('android:process=":watch"', entry.group(0))
-        game = re.search(r'<activity android:name="\.GameActivity"[^>]*/>', manifest, re.S).group(0)
+        game = re.search(
+            r'<activity android:name="(?:org\.bioshock\.port)?\.GameActivity"[^>]*/>', manifest, re.S).group(0)
         self.assertNotIn("android:process", game)
 
     def test_launcher_hook_routes_through_the_watcher_unless_monitoring_is_off(self):
@@ -54,6 +56,11 @@ class CrashWatchTest(unittest.TestCase):
         self.assertIn("CrashReport.EXTRA_EXIT_CODE, result", game)
         watch = read(APP / "GameWatchActivity.java")
         self.assertIn("CrashReport.plannedStop(this, started) != null", watch)
+        self.assertIn("CrashReport.quietExit(", watch)
+        report = read(APP / "CrashReport.java")
+        self.assertIn("userRemovedTask", report)
+        self.assertIn("swipeupclean", report)
+        self.assertIn("remove task", report)
 
     def test_report_reads_the_native_fault_report(self):
         report = read(APP / "CrashReport.java")
