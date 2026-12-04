@@ -575,7 +575,7 @@ JNIEXPORT jint JNICALL Java_org_bioshock_port_GameActivity_nativeStart(JNIEnv *e
                                                "BIOSHOCK_QA_CONSOLE", "BIOSHOCK_QA_CONSOLE_FILE", "BIOSHOCK_QA_FIXED_DT", "BIOSHOCK_QA_FPS_45", "BIOSHOCK_HIGH_REFRESH",
                                                "BIOSHOCK_LOADING_BACKOFF", "BIOSHOCK_NATIVE_ZLIB", "BIOSHOCK_NATIVE_CRT",
                                                "BIOSHOCK_FMOD_OUTPUT", "BIOSHOCK_FMOD_RATE", "BIOSHOCK_BINK_OUTPUT", "BIOSHOCK_BINK_THREADED_IO", "BIOSHOCK_BINK_TRACE",
-                                               "BIOSHOCK_AUDIO_URGENT", "BIOSHOCK_TEXTURE_PACK", "BIOSHOCK_ADPF", "BIOSHOCK_ADPF_TARGET",
+                                               "BIOSHOCK_AUDIO_URGENT", "BIOSHOCK_TEXTURE_PACK", "BIOSHOCK_PACK_VERIFY", "BIOSHOCK_ADPF", "BIOSHOCK_ADPF_TARGET",
                                                "BIOSHOCK_SCRIPT_CYCLES", "BIOSHOCK_FREEVERB_MEMORY", "BIOSHOCK_VERBOSE",
                                                "BIOSHOCK_NATIVE_UI", "BIOSHOCK_HUD_TARGET_TOP", "BIOSHOCK_QA_CRASH", "BIOSHOCK_SAVE_GUARD",
                                                "BIOSHOCK_SAVE_TRACE", "BIOSHOCK_SAVE_STALL", "BIOSHOCK_QA_INPUT_TRACE" };

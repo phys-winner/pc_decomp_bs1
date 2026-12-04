@@ -45,6 +45,7 @@
 !/tools/**/*.py
 !/tools/**/*.sh
 !/tools/pcrecomp.patch
+!/tools/oboe-close-1322.patch
 !/tools/panvk-jm-occlusion.patch
 !/tools/panvk-jm-occlusion-elf.patch
 !/tools/**/*.c

@@ -31,7 +31,8 @@
     "reference/ut3/reference/audio-runtime/licenses/OpenAL-COPYING.txt": "d808ce217e5b611854da622b57ec29fe545584c48bc5352fae72a4b6e5074a15",
     "reference/ut3/reference/audio-runtime/licenses/OpenAL-PFFFT-LICENSE.txt": "64056328b3e7bc104e24ef96accc1a7abead156f0c02d1b87c97e3f3a28030de",
     "reference/ut3/reference/audio-runtime/licenses/SOURCE-PROVENANCE.txt": "c9a85550bb0ca01b1f6ec78572096f60715f7967fe48c90ba2ba9b0440ea114d",
-    "reference/ut3/reference/audio-runtime/licenses/LLVM-NDK-NOTICE.txt": "f96f763beb66a7ba7a667647fc64c0226ace875e590c831fdd9579ec1c1d91e1"
+    "reference/ut3/reference/audio-runtime/licenses/LLVM-NDK-NOTICE.txt": "f96f763beb66a7ba7a667647fc64c0226ace875e590c831fdd9579ec1c1d91e1",
+    "tools/oboe-close-1322.patch": "a55ccd1bd78ac9213ec9e86b1f41d661aa8ef41096bcb13b9f247c34c6b0fc72"
   },
   "runtime": {
     "libc++_shared.so": "reference/ut3/reference/audio-runtime/arm64-v8a/libc++_shared.so",
@@ -48,7 +49,10 @@
   },
   "toolchain": {
     "android_ndk_version": "27.2.12479018",
-    "compiler_sha256": "39187ddc9bc25d52e1ae3bff3561d1459e66856ce7c75f391f9f980c1258bdef"
+    "compiler_sha256": "39187ddc9bc25d52e1ae3bff3561d1459e66856ce7c75f391f9f980c1258bdef",
+    "cmake_version": "3.22.1",
+    "cmake_sha256": "41d609bae2a65a9a8e2060bb222d6e031d33c0546054d354137eb490933cb8ac",
+    "ninja_sha256": "d5d6705439aac3162ff6cfb1509246cdbbecaf9d10d7c846713af2c07d8d7ee8"
   },
   "upstream_receipt": "reference/ut3/reference/audio-runtime/upstream-build-receipt.json",
   "upstream_recipe": "reference/ut3/reference/audio-runtime/rebuild/build_native_audio.py",
@@ -66,12 +70,31 @@
     "source": "sibling UT3 port reference/audio-runtime (EAX rebuild of the same pinned OpenAL Soft 1.25.2 / Oboe 1.11.0 sources)",
     "cmake_change": "ALSOFT_EAX=ON plus non-Android backends explicitly OFF (see upstream-build-receipt.json cmake_options)",
     "library_sha256": "0c628d5326314a471c0f230a64f64cba8729369aa433d2f3e193852ee2ee2af7",
-    "previous_library_sha256": "e754134ce0541420f44bf83c3ab3ce63041a0a8bb4d4f2f88a23a8a6e4a5a179"
+    "previous_library_sha256": "e754134ce0541420f44bf83c3ab3ce63041a0a8bb4d4f2f88a23a8a6e4a5a179",
+    "bioshock_overlay": "API 26 staging applies tools/oboe-close-1322.patch (OpenAL Soft #1322, sha256 a55ccd1bd78ac9213ec9e86b1f41d661aa8ef41096bcb13b9f247c34c6b0fc72) before the retained recipe overlays. library_sha256 stays the unpatched UT3 API 30 import; the shipped library is build/native-audio/runtime/libopenal.so."
   },
   "features": {
     "EAX": "1-5 over native OpenAL Soft, four auxiliary sends",
     "output": "Oboe AAudio",
     "mixer": "ARM64 CPU / NEON"
   },
-  "runtime_note": "libopenal.so: EAX build imported from the UT3 port; embedded NDK header path strings (__FILE__ diagnostics) carry 'C:/Users/builder/...' in place of the build machine's user name: equal length, no other byte differs from the built library"
+  "runtime_note": "libopenal.so: EAX build imported from the UT3 port; embedded NDK header path strings (__FILE__ diagnostics) carry 'C:/Users/builder/...' in place of the build machine's user name: equal length, no other byte differs from the built library",
+  "staged_runtime_sha256": {
+    "libc++_shared.so": "f9992c4ba6b7c5a716e3a202fceb1ce029d6a2b0605838ac6b3219f489dd7970",
+    "libopenal.so": "cbebd5d7d2e45b7c64d73a4502787fdd8062b15f02b54c3481518a6228427369"
+  },
+  "rebuild_build_id": {
+    "30": "23a4b75bcd4b52e0ea3e3b69617dae71642985be",
+    "26": "aa62bbedac7789b1206103bd20e949ee4ee1d5d6"
+  },
+  "rebuild_runtime_sha256": {
+    "30": {
+      "libc++_shared.so": "f9992c4ba6b7c5a716e3a202fceb1ce029d6a2b0605838ac6b3219f489dd7970",
+      "libopenal.so": "52e001f70435f805cd67460b576e5db437921dc53f8c0ec028aaa2710b8d071a"
+    },
+    "26": {
+      "libc++_shared.so": "f9992c4ba6b7c5a716e3a202fceb1ce029d6a2b0605838ac6b3219f489dd7970",
+      "libopenal.so": "cbebd5d7d2e45b7c64d73a4502787fdd8062b15f02b54c3481518a6228427369"
+    }
+  }
 }

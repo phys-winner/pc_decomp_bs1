@@ -46,6 +46,13 @@ is intended for sideloading. Device, driver and full-campaign coverage is limite
 The build uses Python 3.12+, a JDK (`JAVA_HOME`), Android SDK Platform 37.2,
 Build Tools `37.0.0`, NDK r30 (`30.0.16248370`) and SDK CMake `4.1.2`.
 Set `ANDROID_NDK_HOME` to that NDK if the environment already defines it.
+
+Native audio separately requires SDK CMake `3.22.1` (`sdkmanager "cmake;3.22.1"`)
+and NDK `27.2.12479018`, with CMake/Ninja/compiler SHA-256 pins in
+`dependencies-audio.json`. The audio builder verifies the binaries and CMake version
+before replaying the retained recipe, then verifies the API 30 and staged API 26
+runtime hashes. Explicit GNU build ID pins preserve the accepted C2 binaries
+when recipe text changes.
 Provide the shared port launcher through `PORT_LAUNCHER`, `android/launcher`,
 or a sibling `launcher` directory.
 

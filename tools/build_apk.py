@@ -28,6 +28,19 @@ SHIPPED_LIBRARY_COMPRESSLEVEL = 9
 def run(*args):
     subprocess.run([str(arg) for arg in args], cwd=ROOT, check=True)
 
+
+def x87_locals_decision(receipt, matched=True, allow_no_x87_locals=False):
+    """Return (allowed, warning) for a library's native-build x87-locals receipt state."""
+    if not matched or not isinstance(receipt, dict) or "x87_locals" not in receipt:
+        return True, "Warning: x87-locals state is unknown for this library receipt."
+    enabled = receipt["x87_locals"]
+    if enabled is None or enabled is False or enabled == 0:
+        message = "Native library was built without --x87-locals; refusing to package it."
+        if allow_no_x87_locals:
+            return True, "Warning: " + message + " Continuing because --allow-no-x87-locals was given."
+        return False, message + " Rebuild with --x87-locals or use --allow-no-x87-locals for diagnostics."
+    return True, None
+
 def launcher_sources():
     sources = list((LAUNCHER / "android/src").rglob("*.java"))
     sources.extend(LAUNCHER / name for name in ("tools/launcher.py", "tools/shader_apk.py", "native/vulkan_probe.c",
@@ -152,6 +165,8 @@ def stage_shipping_library(library, destination, strip):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", type=Path, help="Use an already built libbioshock.so")
+    parser.add_argument("--allow-no-x87-locals", action="store_true",
+                        help="Allow a library built without x87 locals (diagnostics only)")
     parser.add_argument("--output", type=Path, default=ROOT / "build/apk/bioshock.apk")
     parser.add_argument("--diagnostics", action="store_true", help="Package guest diagnostic instrumentation")
     parser.add_argument("--ios-ipa", type=Path, help="Extract the original controls from a local BioShock iOS 1.3.5 IPA")
@@ -165,15 +180,22 @@ def main():
     java = Path(os.environ["JAVA_HOME"]) / "bin"
     library = args.library or ROOT / "build/android/libbioshock.so"
     if not args.library:
-        run(sys.executable, ROOT / "tools/build_android.py", "--shared", *(["--diagnostics"] if args.diagnostics else []))
+        run(sys.executable, ROOT / "tools/build_android.py", "--shared", "--x87-locals", *(["--diagnostics"] if args.diagnostics else []))
     library = library.resolve()
     data = library.read_bytes()
     if len(data) < 64 or data[:5] != b"\x7fELF\x02" or struct.unpack_from("<HH", data, 16) != (3, 183):
         parser.error("The APK requires an AArch64 ELF shared library")
     runtime, pinned, licenses = native_dependencies()
     native_pins = {path.relative_to(ROOT).as_posix(): digest for path, digest in pinned.items()}
-    built = json.loads(library.with_suffix(".json").read_text())
-    if built.get("sha256") != hashlib.sha256(data).hexdigest() or built.get("native_dependencies") != native_pins:
+    receipt_path = library.with_suffix(".json")
+    built = json.loads(receipt_path.read_text()) if receipt_path.is_file() else {}
+    receipt_matches = built.get("sha256") == hashlib.sha256(data).hexdigest()
+    allowed, warning = x87_locals_decision(built, receipt_matches, args.allow_no_x87_locals)
+    if warning:
+        print(warning, file=sys.stderr)
+    if not allowed:
+        parser.error(warning)
+    if not receipt_matches or built.get("native_dependencies") != native_pins:
         parser.error("Game library receipt does not match the current native audio/Vulkan driver bundle; rebuild it first")
     if built.get("launcher_native_headers") != launcher_native_inputs():
         parser.error("Game library receipt does not match the launcher's native headers; rebuild it first")

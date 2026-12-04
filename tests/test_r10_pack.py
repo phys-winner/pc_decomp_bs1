@@ -25,7 +25,16 @@ HARNESS = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "ut3tx.h"
+
+/* Platform timing/accounting doubles; the production Android path uses the
+ * monotonic clock and process-wide texture-cache telemetry. */
+#define CLOCK_MONOTONIC 1
+static int clock_gettime(int clock, struct timespec *t) {
+    static long ticks; (void)clock; t->tv_sec=0; t->tv_nsec=++ticks; return 0;
+}
+static void void_texture_cache_prefault_time(uint64_t ns) { (void)ns; }
 
 #define R10_LOG(...) (printf("[r10] " __VA_ARGS__), printf("\n"))
 enum { R10_FMT_COLOR = 0, R10_FMT_DEPTH, R10_FMT_BC, R10_FMT_TYPELESS };

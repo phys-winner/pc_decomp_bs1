@@ -10,6 +10,8 @@
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
+#include <time.h>
 #include <unistd.h>
 
 static const uint8_t *pack;
@@ -19,6 +21,67 @@ static uint32_t count, family;
 static tvtx_crc_tables tables;
 _Static_assert(sizeof(tvtx_header)==72,"UTX3 header layout");
 _Static_assert(sizeof(utx_entry)==48,"UTX3 entry layout");
+
+/* Counters include process-wide major faults during find, not thread attribution.
+ * Serialize accounting only: never hold this mutex across pack I/O or guest unlock. */
+static pthread_mutex_t stats_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+    uint64_t calls, results[5], find_ns, prefault_ns, prefault_calls;
+    uint64_t find_max_ns, prefault_max_ns, slow, prefault_slow, major, last_log;
+} stats;
+static int verify_full;
+static uint64_t cache_now(void)
+{
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t);
+    return (uint64_t)t.tv_sec*1000000000ull+t.tv_nsec;
+}
+static void cache_log_locked(void)
+{
+    void_log("[textures] lookup totals=%llu matches=%llu key_miss=%llu metadata_miss=%llu short_chain=%llu content_miss=%llu verify=%s find_ms=%.3f find_max_ms=%.3f find_gt8=%llu find_majflt=%llu prefault_calls=%llu prefault_ms=%.3f prefault_max_ms=%.3f prefault_gt8=%llu",
+        (unsigned long long)stats.calls,(unsigned long long)stats.results[0],
+        (unsigned long long)stats.results[1],(unsigned long long)stats.results[2],
+        (unsigned long long)stats.results[3],(unsigned long long)stats.results[4],verify_full?"full":"sample",
+        stats.find_ns/1e6,stats.find_max_ns/1e6,(unsigned long long)stats.slow,
+        (unsigned long long)stats.major,(unsigned long long)stats.prefault_calls,
+        stats.prefault_ns/1e6,stats.prefault_max_ns/1e6,(unsigned long long)stats.prefault_slow);
+}
+static void cache_exit_log(void)
+{
+    pthread_mutex_lock(&stats_lock); cache_log_locked(); pthread_mutex_unlock(&stats_lock);
+}
+static void cache_maybe_log(uint64_t now)
+{
+    if(!stats.last_log||now-stats.last_log>=10000000000ull) {
+        stats.last_log=now; cache_log_locked();
+    }
+}
+void void_texture_cache_prefault_time(uint64_t ns)
+{
+    pthread_mutex_lock(&stats_lock);
+    ++stats.prefault_calls; stats.prefault_ns+=ns;
+    if(ns>stats.prefault_max_ns)stats.prefault_max_ns=ns;
+    if(ns>8000000)++stats.prefault_slow;
+    cache_maybe_log(cache_now()); pthread_mutex_unlock(&stats_lock);
+}
+
+/* The key hashes ALL guest bytes (CRC32 + CRC32C), with size/format checked
+ * separately. For ~40k non-adversarial game textures an accidental key collision
+ * also passing these 768 bytes is negligible. This is not an integrity check for
+ * malicious/corrupt packs: BIOSHOCK_PACK_VERIFY=full restores full comparison.
+ * Small mips are checked whole; subtraction is bounded before sampling. */
+static int cache_raw_equal(const uint8_t *a,const uint8_t *b,size_t n)
+{
+    if(verify_full||n<=768)return !memcmp(a,b,n);
+    return !memcmp(a,b,256)&&!memcmp(a+(n-256)/2,b+(n-256)/2,256)&&
+           !memcmp(a+n-256,b+n-256,256);
+}
+/* Read-ahead is a hint, not a guarantee of one I/O or asynchronous completion. */
+static void cache_willneed(const uint8_t *p,size_t n)
+{
+    size_t page=(size_t)sysconf(_SC_PAGESIZE);
+    uintptr_t begin=(uintptr_t)p&~(uintptr_t)(page-1);
+    madvise((void*)begin,(uintptr_t)p+n-begin,MADV_WILLNEED);
+}
 
 int void_texture_cache_family(void) { return pack ? (int)family : 0; }
 
@@ -40,8 +103,9 @@ void void_texture_cache_init(const char *game)
        (uint64_t)h.count*sizeof(utx_entry)!=size-h.index_offset) { close(fd);void_log("[textures] invalid cache header; using DXT");return; }
     const uint8_t *data=mmap(NULL,(size_t)size,PROT_READ,MAP_PRIVATE,fd,0);close(fd);
     if(data==MAP_FAILED)return;
-    /* Levels are read where the game's textures are, not in file order: no readahead around them. */
-    madvise((void*)data,(size_t)size,MADV_RANDOM);
+    /* Keep normal readahead: MADV_RANDOM made payload reads serial page faults. */
+    madvise((void*)data,(size_t)size,MADV_NORMAL);
+    cache_willneed(data+h.index_offset,(size_t)(size-h.index_offset));
     pack_size=(size_t)size;
     const utx_entry *index=(const utx_entry*)(data+h.index_offset);
     for(uint32_t i=0;i<h.count;i++) {
@@ -61,6 +125,9 @@ void void_texture_cache_init(const char *game)
             munmap((void*)data,(size_t)size);void_log("[textures] invalid cache index; using DXT");return;
         }
     }
+    const char *verify=getenv("BIOSHOCK_PACK_VERIFY");
+    verify_full=verify&&!strcmp(verify,"full");
+    atexit(cache_exit_log);
     tvtx_crc_init(&tables);pack=data;entries=index;count=h.count;family=h.family;
     void_log("[textures] optional %s cache: %u mip keys, %llu bytes",h.family==2?"ASTC":"ETC2",count,(unsigned long long)size);
 }
@@ -70,19 +137,33 @@ const utx_entry *void_texture_cache_find(uint32_t format,uint32_t w,uint32_t h,u
     if(!pack||!data||!w||!h||w>16384||h>16384||!levels||levels>15||
        (format!=0x31545844u&&format!=0x33545844u&&format!=0x35545844u)||
        pitch!=((w+3)/4)*(format==0x31545844u?8:16))return NULL;
+    uint64_t start=cache_now();
+    struct rusage before,after;
+    int measured=getrusage(RUSAGE_SELF,&before)==0;
     uint64_t bytes=utx_level_size(format,w,h);
     const utx_entry *e=utx_find(entries,count,utx_key(&tables,format,w,h,data,(size_t)bytes));
     unsigned reason=0;
     if(!e)reason=1;
     else if(e->width!=w||e->height!=h||e->dxt!=(format==0x31545844u?1:format==0x33545844u?3:5))reason=2;
     else if(e->levels<levels)reason=3;
-    else if(memcmp(data,pack+e->raw_offset,(size_t)bytes))reason=4;
-    static uint64_t lookups,results[5];
-    ++results[reason];++lookups;
-    if(lookups<=8||!(lookups&(lookups-1)))
-        void_log("[textures] lookup totals=%llu matches=%llu key_miss=%llu metadata_miss=%llu short_chain=%llu content_miss=%llu last=%ux%u levels=%u indexed_levels=%u",
-            (unsigned long long)lookups,(unsigned long long)results[0],(unsigned long long)results[1],
-            (unsigned long long)results[2],(unsigned long long)results[3],(unsigned long long)results[4],w,h,levels,e?e->levels:0);
+    else {
+        const uint8_t *raw=pack+e->raw_offset;
+        if(verify_full||bytes<=768)cache_willneed(raw,(size_t)bytes);
+        else {
+            cache_willneed(raw,256);
+            cache_willneed(raw+((size_t)bytes-256)/2,256);
+            cache_willneed(raw+(size_t)bytes-256,256);
+        }
+        if(!cache_raw_equal(data,pack+e->raw_offset,(size_t)bytes))reason=4;
+    }
+    uint64_t elapsed=cache_now()-start;
+    measured=measured&&getrusage(RUSAGE_SELF,&after)==0;
+    pthread_mutex_lock(&stats_lock);
+    ++stats.calls; ++stats.results[reason]; stats.find_ns+=elapsed;
+    if(elapsed>stats.find_max_ns)stats.find_max_ns=elapsed;
+    if(elapsed>8000000)++stats.slow;
+    if(measured&&after.ru_majflt>=before.ru_majflt)stats.major+=after.ru_majflt-before.ru_majflt;
+    cache_maybe_log(cache_now()); pthread_mutex_unlock(&stats_lock);
     return reason?NULL:e;
 }
 const uint8_t *void_texture_cache_raw(const utx_entry *e) { return pack+e->raw_offset; }
@@ -102,5 +183,7 @@ void void_texture_cache_done(const uint8_t *p,size_t bytes)
     uintptr_t start=(uintptr_t)p&~(window-1),end=((uintptr_t)p+bytes+window-1)&~(window-1);
     if(start<(uintptr_t)pack)start=(uintptr_t)pack;
     if(end>(uintptr_t)(pack+pack_size))end=(uintptr_t)(pack+pack_size);
-    madvise((void*)start,end-start,MADV_DONTNEED);
+    uintptr_t index_page=(uintptr_t)entries&~((uintptr_t)sysconf(_SC_PAGESIZE)-1);
+    if(end>index_page)end=index_page;
+    if(end>start)madvise((void*)start,end-start,MADV_DONTNEED);
 }

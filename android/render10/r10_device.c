@@ -242,11 +242,27 @@ static void set_cbs(r10_device *d, r10_stage_state *s, uint32_t dirty, uint32_t 
     }
 }
 
-static void set_srvs(r10_device *d, r10_stage_state *s, uint32_t dirty, uint32_t start, uint32_t num, uint32_t array)
+static void set_srvs(r10_device *d, r10_stage_state *s, uint32_t dirty, const char *stage, uint32_t start, uint32_t num, uint32_t array)
 {
     for (uint32_t i = 0; i < num && start + i < R10_SRV_SLOTS; ++i) {
         uint32_t g = array ? MEM32(array + 4 * i) : 0;
-        r10_view *v = g ? (r10_view *)r10_object_from(g, R10_KIND_SRV) : NULL;
+        r10_view *v = NULL;
+        if (g) {
+            r10_object *o = (r10_object *)void_com_host(g);
+            if (o->kind != R10_KIND_SRV) {
+                static struct { uint32_t guest; r10_kind kind; } logged[8];
+                static unsigned logged_count;
+                int seen = 0;
+                for (unsigned n = 0; n < logged_count; ++n)
+                    if (logged[n].guest == g && logged[n].kind == o->kind) { seen = 1; break; }
+                if (!seen && logged_count < 8) {
+                    logged[logged_count].guest = g;
+                    logged[logged_count++].kind = o->kind;
+                    R10_LOG("%s shader resource slot %u expected kind %d, got kind %d object %08X; binding NULL",
+                            stage, start + i, R10_KIND_SRV, o->kind, g);
+                }
+            } else v = (r10_view *)o;
+        }
         if (v && bound_as_target(d, v)) {
             static unsigned logged;
             if (logged++ < 8) R10_LOG("shader resource slot %u views a bound render target: set to NULL (D3D10 hazard rule)", start + i);
@@ -279,9 +295,9 @@ static void get_slots(void *const *slots, uint32_t limit, uint32_t start, uint32
 COM_METHOD(dev, VSSetConstantBuffers, 4) { r10_device *d = dev(); set_cbs(d, &d->st.vs, R10_DIRTY_VS_CB, ARG(1), ARG(2), ARG(3)); return 0; }
 COM_METHOD(dev, PSSetConstantBuffers, 4) { r10_device *d = dev(); set_cbs(d, &d->st.ps, R10_DIRTY_PS_CB, ARG(1), ARG(2), ARG(3)); return 0; }
 COM_METHOD(dev, GSSetConstantBuffers, 4) { r10_device *d = dev(); set_cbs(d, &d->st.gs, 0, ARG(1), ARG(2), ARG(3)); return 0; }
-COM_METHOD(dev, VSSetShaderResources, 4) { r10_device *d = dev(); set_srvs(d, &d->st.vs, R10_DIRTY_VS_RESOURCES, ARG(1), ARG(2), ARG(3)); return 0; }
-COM_METHOD(dev, PSSetShaderResources, 4) { r10_device *d = dev(); set_srvs(d, &d->st.ps, R10_DIRTY_PS_RESOURCES, ARG(1), ARG(2), ARG(3)); return 0; }
-COM_METHOD(dev, GSSetShaderResources, 4) { r10_device *d = dev(); set_srvs(d, &d->st.gs, 0, ARG(1), ARG(2), ARG(3)); return 0; }
+COM_METHOD(dev, VSSetShaderResources, 4) { r10_device *d = dev(); set_srvs(d, &d->st.vs, R10_DIRTY_VS_RESOURCES, "VS", ARG(1), ARG(2), ARG(3)); return 0; }
+COM_METHOD(dev, PSSetShaderResources, 4) { r10_device *d = dev(); set_srvs(d, &d->st.ps, R10_DIRTY_PS_RESOURCES, "PS", ARG(1), ARG(2), ARG(3)); return 0; }
+COM_METHOD(dev, GSSetShaderResources, 4) { r10_device *d = dev(); set_srvs(d, &d->st.gs, 0, "GS", ARG(1), ARG(2), ARG(3)); return 0; }
 COM_METHOD(dev, VSSetSamplers, 4) { r10_device *d = dev(); set_samplers(d, &d->st.vs, R10_DIRTY_VS_RESOURCES, ARG(1), ARG(2), ARG(3)); return 0; }
 COM_METHOD(dev, PSSetSamplers, 4) { r10_device *d = dev(); set_samplers(d, &d->st.ps, R10_DIRTY_PS_RESOURCES, ARG(1), ARG(2), ARG(3)); return 0; }
 COM_METHOD(dev, GSSetSamplers, 4) { r10_device *d = dev(); set_samplers(d, &d->st.gs, 0, ARG(1), ARG(2), ARG(3)); return 0; }
