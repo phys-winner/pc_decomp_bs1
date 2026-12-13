@@ -8,6 +8,7 @@
  * machine to a waiting thread instead of re-acquiring it immediately. */
 #define _GNU_SOURCE
 #include "host.h"
+#include "core_fight.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <sched.h>
@@ -382,6 +383,7 @@ static uint64_t now_ns(void)
 }
 
 static void pin_guest_thread(void);
+static void pin_guest_thread_epoch(void);
 extern void d3d_gl_thread_acquire(void) __attribute__((weak));
 extern void d3d_gl_thread_release(void) __attribute__((weak));
 
@@ -635,7 +637,7 @@ static void machine_acquire(void)
     if (machine_stats_on()) { machine_stat_add(0, waited, 1, 0); t_hold_start = now_ns(); }
     pthread_mutex_unlock(&mlock);
     t_machine_owned = 1;
-    if (borrowed) { t_borrowing = 1; return; }   /* the lender's thread placement and GL context stay */
+    if (borrowed) { t_borrowing = 1; pin_guest_thread_epoch(); return; }   /* GL context stays; only stale placement changes */
     /* Android may reset affinity when the app changes lifecycle state. */
     pin_guest_thread();
     if (d3d_gl_thread_acquire) d3d_gl_thread_acquire();
@@ -1883,6 +1885,24 @@ static long cpu_value(int cpu, const char *name)
  * not on every machine acquisition; VOID_GUEST_PIN_EVERY=1 restores that. */
 static const char *guest_core_policy = "off";
 static int guest_pin_every;
+/* All mutable process policy is guarded here; acquisitions read a TLS snapshot.
+ * Initial/lifecycle pins and intentional offloads are not scheduler fights. */
+static pthread_mutex_t core_policy_lock = PTHREAD_MUTEX_INITIALIZER;
+static core_fight guest_fights;
+static core_cpu core_hardware[CPU_SETSIZE], core_dynamic[CPU_SETSIZE];
+static int core_fight_enabled = 1, core_pool_forced, core_cpu_count;
+static uint64_t core_maintenance_at, core_summary_at, core_pool_moved, core_probe_at;
+static unsigned core_putbacks, core_acquires, core_pin_failures;
+static int core_pin_abandoned;
+static __thread unsigned t_pin_failure_streak;
+static __thread cpu_set_t t_affinity_observed;
+static __thread int t_affinity_observed_valid;
+static __thread cpu_set_t t_guest_cores;
+static __thread int t_affinity_expected;
+static void core_maintenance(uint64_t now, int learn);
+static void core_worker_start(void);
+static int core_apply_locked(void);
+
 static unsigned affinity_epoch = 1;
 static __thread unsigned t_affinity_epoch, t_affinity_acquires;
 
@@ -1897,6 +1917,18 @@ static void big_cores_init(void)
      * audio/driver pthreads otherwise inherit the guest's mask. */
     native_worker_original_valid = sched_getaffinity(0, sizeof native_worker_original_mask,
                                                     &native_worker_original_mask) == 0;
+    /* Launcher option core_fight (port.json; the shared launcher's defaultWhen makes it auto on HyperOS),
+     * with the QA switches of perf-flags.env on top (core_fight.h). */
+    const char *option = getenv("PORT_OPTION_CORE_FIGHT");
+    const char *source = getenv("PORT_OPTION_SOURCE_CORE_FIGHT");
+    const char *fight = getenv("VOID_GUEST_CORE_FIGHT");
+    const char *force = getenv("VOID_GUEST_CORE_POOL");
+    core_fight_enabled = core_fight_mode(option, fight, force, &core_pool_forced);
+    void_log("[cores] core_fight=%s (source: %s) detection=%d forced=%d%s%s%s%s",
+             option && *option ? option : "unset", source && *source ? source : "none",
+             core_fight_enabled, core_pool_forced,
+             fight ? " qa VOID_GUEST_CORE_FIGHT=" : "", fight ? fight : "",
+             force ? " qa VOID_GUEST_CORE_POOL=" : "", force ? force : "");
     const char *every = getenv("VOID_GUEST_PIN_EVERY");
     guest_pin_every = every && *every == '1';
     const char *env = getenv("VOID_BIG_CORES");
@@ -1926,6 +1958,14 @@ static void big_cores_init(void)
                 (!native_worker_original_valid || CPU_ISSET(i, &native_worker_original_mask))) {
                 CPU_SET(i, &offload_cores); ++offload_count;
             }
+    core_cpu_count = cpus;
+    for (int i = 0; i < cpus; ++i) {
+        core_hardware[i].capacity = cpu_value(i, "cpu_capacity");
+        core_hardware[i].max_freq = cpu_value(i, "cpufreq/cpuinfo_max_freq");
+        core_dynamic[i] = core_hardware[i];
+        core_dynamic[i].scaling_max_freq = cpu_value(i, "cpufreq/scaling_max_freq");
+        core_dynamic[i].online = cpu_value(i, "online") != 0;
+    }
     guest_core_policy = prime ? "prime" : "perf";
     char list[64] = "";
     for (int i = 0, n = 0; i < cpus && n < 56; ++i)
@@ -1933,6 +1973,138 @@ static void big_cores_init(void)
     void_log("[void] guest threads run on cpus %s (policy %s, %s >= %ld; max %ld, min %ld; re-pin %s)", list,
         guest_core_policy, use_capacity ? "capacity" : "max frequency", threshold, best, worst,
         guest_pin_every ? "every acquisition" : "lifecycle epoch/256 acquisitions");
+}
+
+/* Slow path only: sysfs is never read on a healthy acquisition. */
+static void core_mask_text(const cpu_set_t *mask, char *out, size_t size)
+{
+    size_t n = 0;
+    out[0] = 0;
+    for (int i = 0; i < core_cpu_count && n + 16 < size; ++i)
+        if (CPU_ISSET(i, mask)) n += snprintf(out + n, size - n, "%s%d", n ? "," : "", i);
+}
+
+/* Called under core_policy_lock, including by the first guest pin. */
+static void core_maintenance(uint64_t now, int learn)
+{
+    if (!core_pin_abandoned && (learn || (core_fight_enabled && guest_fights.sticky && now >= core_maintenance_at))) {
+        const core_cpu *table = core_dynamic;
+        unsigned char selected[CPU_SETSIZE];
+        if (learn) core_worker_start();
+        cpu_set_t pool;
+        CPU_ZERO(&pool);
+        int offline = 0;
+        size_t count = core_pool_select(table, (size_t)core_cpu_count, selected);
+        for (int i = 0; i < core_cpu_count; ++i) {
+            if (selected[i]) CPU_SET(i, &pool);
+            if (CPU_ISSET(i, &big_cores) && !table[i].online) offline = 1;
+        }
+        if (learn || (count && !CPU_EQUAL(&pool, &big_cores) &&
+                      (offline || now - core_pool_moved >= CORE_POOL_PAUSE_NS))) {
+            char old[256], next[256], clocks[1024] = "";
+            core_mask_text(&big_cores, old, sizeof old);
+            core_mask_text(count ? &pool : &big_cores, next, sizeof next);
+            for (int i = 0, n = 0; i < core_cpu_count && n + 48 < (int)sizeof clocks; ++i)
+                n += snprintf(clocks + n, sizeof clocks - (size_t)n, "%s%d:%ldMHz%s", i ? "," : "", i,
+                    (table[i].scaling_max_freq > 0 ? table[i].scaling_max_freq : table[i].max_freq) / 1000,
+                    table[i].online ? "" : "(offline)");
+            if (count) {
+                big_cores = pool;
+                guest_core_policy = "fast-pool";
+                core_pool_moved = now;
+                __atomic_add_fetch(&affinity_epoch, 1, __ATOMIC_RELAXED);
+            }
+            void_log("[cores] %s: put-backs=%u window=10s %s -> %s; %s; %s",
+                learn ? "fight" : "pool", learn && !core_pool_forced ? CORE_FIGHT_LIMIT : 0,
+                old, next, clocks, core_pool_forced ? "forced" : (count ? "sticky fast-pool" : "empty pool; retaining mask"));
+        }
+    }
+    if (now >= core_summary_at) {
+        char list[256];
+        core_mask_text(&big_cores, list, sizeof list);
+        double interval = core_summary_at ?
+            (double)(now - (core_summary_at - UINT64_C(60000000000))) / 1e9 : 0.0;
+        void_log("[cores] summary: %s put-backs=%u put-backs/min=%.1f acquisitions=%u interval=%.1fs policy=%s cores=%s learned=%d pin-failures=%u",
+            core_fight_enabled ? "enabled" : "disabled", core_putbacks, interval > 0 ? 60.0 * core_putbacks / interval : 0.0, __atomic_exchange_n(&core_acquires, 0, __ATOMIC_RELAXED),
+            interval,
+            guest_core_policy, list, guest_fights.sticky, core_pin_failures);
+        core_pin_failures = 0;
+        core_putbacks = 0;
+        core_summary_at = now + UINT64_C(60000000000);
+    }
+    __atomic_store_n(&core_maintenance_at, now +
+        (guest_fights.sticky ? UINT64_C(1000000000) : UINT64_C(60000000000)), __ATOMIC_RELAXED);
+}
+
+/* Only the monitor does recurring sysfs I/O; no files are read with policy lock held. */
+static void core_refresh_once(void)
+{
+    core_cpu table[CPU_SETSIZE];
+    for (int i = 0; i < core_cpu_count; ++i) {
+        table[i] = core_hardware[i];
+        table[i].scaling_max_freq = cpu_value(i, "cpufreq/scaling_max_freq");
+        table[i].online = cpu_value(i, "online") != 0;
+    }
+    pthread_mutex_lock(&core_policy_lock);
+    memcpy(core_dynamic, table, sizeof(core_cpu) * (size_t)core_cpu_count);
+    core_maintenance(now_ns(), 0);
+    pthread_mutex_unlock(&core_policy_lock);
+}
+
+static void *core_worker(void *unused)
+{
+    (void)unused;
+    if (native_worker_original_valid)
+        sched_setaffinity(0, sizeof native_worker_original_mask, &native_worker_original_mask);
+    do {
+        core_refresh_once();
+        struct timespec delay = {1, 0};
+        while (nanosleep(&delay, &delay) && errno == EINTR) {}
+    } while (!__atomic_load_n(&core_pin_abandoned, __ATOMIC_RELAXED));
+    return NULL;
+}
+
+/* Called under the policy lock, once after learning; healthy runs create no monitor. */
+static void core_worker_start(void)
+{
+    static int started;
+    if (!started) {
+        pthread_t thread;
+        int error = pthread_create(&thread, NULL, core_worker, NULL);
+        started = 1; /* A failed creation must not turn into a hot-path retry loop. */
+        if (!error) pthread_detach(thread);
+        else void_log("[cores] monitor unavailable: %s; retaining cached pool", strerror(error));
+    }
+}
+
+static void core_abandon_locked(void)
+{
+    if (core_pin_abandoned) return;
+    __atomic_store_n(&core_pin_abandoned, 1, __ATOMIC_RELAXED);
+    guest_core_policy = "android-fallback";
+    if (native_worker_original_valid) big_cores = native_worker_original_mask;
+    __atomic_add_fetch(&affinity_epoch, 1, __ATOMIC_RELAXED);
+    void_log("[cores] fallback: pool pin failed; restoring captured Android mask once, then no periodic pin");
+}
+
+/* Remember the kernel's accepted mask, including stable cpuset/offline clipping. */
+static int core_apply_locked(void)
+{
+    int result = core_pin_abandoned && !native_worker_original_valid ? 0 :
+        sched_setaffinity(0, sizeof big_cores, &big_cores);
+    if (result) {
+        ++core_pin_failures;
+        if (!t_pin_failure_streak++) void_log("[cores] pin failed: %s; observing failure streak", strerror(errno));
+        t_affinity_observed_valid = 0;
+    } else {
+        t_pin_failure_streak = 0;
+        t_affinity_observed_valid = !sched_getaffinity(0, sizeof t_affinity_observed, &t_affinity_observed);
+    }
+    /* A rejected mask is still an observed policy: continue probing, not silently disarm. */
+    t_affinity_expected = 1;
+    t_guest_cores = big_cores;
+    t_affinity_epoch = __atomic_load_n(&affinity_epoch, __ATOMIC_RELAXED);
+    return result;
 }
 
 /* Long native work a guest thread does with the machine released (for example
@@ -1943,12 +2115,20 @@ static void big_cores_init(void)
 void void_guest_offload_begin(void)
 {
     pthread_once(&big_cores_once, big_cores_init);
-    if (offload_count) sched_setaffinity(0, sizeof offload_cores, &offload_cores);
+    if (offload_count && !__atomic_load_n(&core_pin_abandoned, __ATOMIC_RELAXED)) {
+        t_affinity_expected = 0;
+        sched_setaffinity(0, sizeof offload_cores, &offload_cores);
+    }
 }
 
 void void_guest_offload_end(void)
 {
-    if (offload_count) sched_setaffinity(0, sizeof big_cores, &big_cores);
+    if (offload_count) {
+        pthread_mutex_lock(&core_policy_lock);
+        if (!core_pin_abandoned || t_affinity_epoch != __atomic_load_n(&affinity_epoch, __ATOMIC_RELAXED))
+            core_apply_locked();
+        pthread_mutex_unlock(&core_policy_lock);
+    }
 }
 
 static void pin_guest_thread(void)
@@ -1956,9 +2136,70 @@ static void pin_guest_thread(void)
     pthread_once(&big_cores_once, big_cores_init);
     if (!big_cores_count) return;
     unsigned epoch = __atomic_load_n(&affinity_epoch, __ATOMIC_RELAXED);
-    if (!guest_pin_every && t_affinity_epoch == epoch && (++t_affinity_acquires & 255u)) return;
-    t_affinity_epoch = epoch;
-    sched_setaffinity(0, sizeof big_cores, &big_cores);
+    int current = t_affinity_epoch == epoch;
+    int established = t_affinity_expected && current;
+    uint64_t now = now_ns();
+    int cpu = -1;
+    /* Unlike glibc's rseq path, bionic sched_getcpu calls __getcpu (a syscall).
+     * Sample at up to 100 Hz across all guest threads, independent of acquisition
+     * rate: up to 1000 observations/10 s, enough for the 30 put-back threshold.
+     * The ordinary acquisition only reads the vDSO clock and a relaxed atomic. */
+    if (core_fight_enabled && established && !__atomic_load_n(&core_pin_abandoned, __ATOMIC_RELAXED)) {
+        uint64_t probe = __atomic_load_n(&core_probe_at, __ATOMIC_RELAXED);
+        if (now >= probe && __atomic_compare_exchange_n(&core_probe_at, &probe,
+                now + UINT64_C(10000000), 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) cpu = sched_getcpu();
+    }
+    int outside = cpu >= 0 && cpu < CPU_SETSIZE && !CPU_ISSET(cpu, &t_guest_cores);
+    int periodic = guest_pin_every || (t_affinity_epoch == epoch && !(++t_affinity_acquires & 255u));
+    __atomic_add_fetch(&core_acquires, 1, __ATOMIC_RELAXED);
+    int due = now >= __atomic_load_n(&core_maintenance_at, __ATOMIC_RELAXED);
+    if (current && ((!due && __atomic_load_n(&core_pin_abandoned, __ATOMIC_RELAXED)) || (!outside && !periodic && !due))) return;
+    pthread_mutex_lock(&core_policy_lock);
+    epoch = __atomic_load_n(&affinity_epoch, __ATOMIC_RELAXED);
+    current = t_affinity_epoch == epoch;
+    established = t_affinity_expected && current;
+    if (core_pin_abandoned) {
+        if (!current) core_apply_locked();
+        if (due) core_maintenance(now, 0);
+        pthread_mutex_unlock(&core_policy_lock);
+        return;
+    }
+    int changed = 0;
+    /* Preserve the old safety-net cadence; inspect the mask before overwriting it.
+     * Outside-CPU checks need no affinity syscall on the ordinary fast path. */
+    if (core_fight_enabled && established && periodic && !outside) {
+        cpu_set_t actual;
+        if (!sched_getaffinity(0, sizeof actual, &actual)) {
+            changed = t_affinity_observed_valid && !CPU_EQUAL(&actual, &t_affinity_observed);
+            t_affinity_observed = actual;
+            t_affinity_observed_valid = 1;
+        }
+    }
+    int learn = core_pool_forced && !guest_fights.sticky;
+    if (learn) guest_fights.sticky = 1;
+    if (learn || now >= core_maintenance_at) core_maintenance(now, learn);
+    epoch = __atomic_load_n(&affinity_epoch, __ATOMIC_RELAXED);
+    if (!current || outside || periodic || t_affinity_epoch != epoch) {
+        int result = core_apply_locked();
+        if (core_fight_enabled && (result || (established && (outside || changed)))) {
+            if (!result) ++core_putbacks;
+            if (!guest_fights.sticky && core_fight_note(&guest_fights, now)) {
+                core_maintenance(now, 1);
+                result = core_apply_locked();
+            }
+            if (result && guest_fights.sticky) {
+                core_abandon_locked();
+                core_apply_locked();
+            }
+        }
+    }
+    pthread_mutex_unlock(&core_policy_lock);
+}
+
+/* Borrowed-machine entry preserves the GL context and only updates stale placement. */
+static void pin_guest_thread_epoch(void)
+{
+    if (t_affinity_epoch != __atomic_load_n(&affinity_epoch, __ATOMIC_RELAXED)) pin_guest_thread();
 }
 
 enum { NATIVE_AFFINITY_SCOPES = 16 };

@@ -30,7 +30,7 @@ static const char *setting_keys[] = {
     "touchAltSensitivity", "touchAcceleration", "touchFireLook", "touchEnabled", "touchUse", "touchPrompts", "renderScale", "upscaler",
     "anisotropy", "playerFov", "weaponFov", "physicsRate", "fixScrounger", "cutsceneFps", "mouseRaw",
     "touchScheme", "iosUiScale", "haptic", "hapticStrength", "touchAimAssist", "padAimAssist", "touchWeaponBar", "renderResolutions",
-    "cheats", "reloadDoubleTap", "reloadRadial", "touchStickDeadZone", "touchStickVisibility", "touchStaticStick",
+    "cheats", "ammoSwitchButton", "reloadAmmoLongPress", "weaponSwitch", "reloadDoubleTap", "reloadRadial", "touchStickDeadZone", "touchStickVisibility", "touchStaticStick",
     "resetLayout", "editLayout"
 };
 /* The movement page fetches its options together when opened. */
@@ -256,6 +256,16 @@ static void log_render_config(void)
 void void_bioshock_settings_poll(void)
 {
     static int render_setting_loaded;
+    static int touch_settings_logged;
+    if (!touch_settings_logged && void_machine_is_owned() && void_android_port_setting) {
+        char ammo[4096], reload[4096], weapon[4096];
+        if (!request_port_setting("ammoSwitchButton", NULL, ammo, sizeof ammo) &&
+            !request_port_setting("reloadAmmoLongPress", NULL, reload, sizeof reload) &&
+            !request_port_setting("weaponSwitch", NULL, weapon, sizeof weapon)) {
+            void_log("[touch] ammo_button=%s reload_longpress=%s weapon_switch=%s", ammo, reload, weapon);
+            touch_settings_logged = 1;
+        }
+    }
 #ifdef UT3_ANDROID_APP
     if (void_machine_is_owned()) log_render_config();
 #endif

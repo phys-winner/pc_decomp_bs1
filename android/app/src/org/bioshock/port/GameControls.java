@@ -173,7 +173,7 @@ final class GameControls extends View implements SensorEventListener {
     private final Runnable ammoHold=new Runnable() {
         @Override public void run() {
             if(ammoId<0||!playing||editing)return;
-            input.pulse(TouchInput.AMMO_DOWN);
+            if(reloadAmmoLongPress)input.pulse(TouchInput.AMMO_DOWN);
             swallowed=ammoId;ammoId=-1;
             haptic(HapticFeedbackConstants.LONG_PRESS);
         }
@@ -234,6 +234,7 @@ final class GameControls extends View implements SensorEventListener {
         }
     };
     private boolean reloadRadial,reloadDoubleTap;
+    private boolean ammoSwitchButton,reloadAmmoLongPress=true,weaponSwitch;
     private final ReloadGesture reload=new ReloadGesture();
     private final Runnable weaponHold=new Runnable() {
         @Override public void run() { if(weaponId>=0&&!weaponPicker&&reload.wantsHold())startPicker(); }
@@ -319,6 +320,9 @@ final class GameControls extends View implements SensorEventListener {
             uiScale=TouchLayout.clampUiScale(p.getFloat("uiScale",TouchLayout.defaultUiScale(getResources().getConfiguration().smallestScreenWidthDp)));
             leftHanded=p.getBoolean("touchLeftHanded",false);
             showMore=p.getBoolean("touchMore",false);
+            ammoSwitchButton=p.getBoolean("ammoSwitchButton",false);
+            reloadAmmoLongPress=p.getBoolean("reloadAmmoLongPress",true);
+            weaponSwitch=p.getBoolean("weaponSwitch",false);
             reloadRadial=p.getBoolean("reloadRadial",false);
             reloadDoubleTap=p.getBoolean("reloadDoubleTap",false);
             vitalsControl=p.getBoolean("touchVitals",true);
@@ -919,7 +923,8 @@ final class GameControls extends View implements SensorEventListener {
 
     @Override protected void onDraw(Canvas canvas) {
         if(layoutDirty)buildLayout();
-        if(iosScheme()&&playing&&!editing){drawIos(canvas);return;}
+        if(iosScheme()&&playing&&!editing){drawIos(canvas);drawAmmoButton(canvas);return;}
+        drawAmmoButton(canvas);
         Typeface previousFont=paint.getTypeface();
         if(editing) {
             loadEditorStyle();
@@ -1372,6 +1377,7 @@ final class GameControls extends View implements SensorEventListener {
         updateGyro();invalidate();
     }
     private void iosDown(int id,float x,float y,long time) {
+        if(ammoButtonHit(x,y)){input.pulse(TouchInput.AMMO_DOWN);swallowed=id;haptic(HapticFeedbackConstants.VIRTUAL_KEY);return;}
         if(iosSlot(id)>=0)return;
         if(pieOpen&&pieDown(id,x,y))return;
         if(vitalsId<0&&!pieOpen&&vitalsHit(x,y)) {
@@ -1386,7 +1392,7 @@ final class GameControls extends View implements SensorEventListener {
         int hit=IosTouchLayout.hit(pad,iosRects,iosAllow(pad),x,y,8*dp);
         if(hit>=0){
             IosTouchLayout.Spec spec=IosTouchLayout.spec(pad,hit);
-            if(spec.action==IosTouchLayout.RELOAD&&(reloadRadial||reloadDoubleTap)){weaponDown(id,x,y,time);return;}
+            if(spec.action==IosTouchLayout.RELOAD&&(reloadRadial||reloadDoubleTap||weaponSwitch)){weaponDown(id,x,y,time);return;}
             if(spec.action==IosTouchLayout.NEXT){
                 if(iosNextId>=0)return;
                 int slot=iosFree();
@@ -1563,6 +1569,7 @@ final class GameControls extends View implements SensorEventListener {
         out[4]=weaponPicker?1:0;
     }
     private void pointerDown(int id,float x,float y,long time) {
+        if(ammoButtonHit(x,y)){input.pulse(TouchInput.AMMO_DOWN);swallowed=id;haptic(HapticFeedbackConstants.VIRTUAL_KEY);return;}
         int control=hit(x,y);
         if(playing&&(vehicleFlags&CONTEXT_CINEMATIC)!=0&&control!=TouchLayout.PAUSE)return;
         if(pieOpen&&pieDown(id,x,y))return;
@@ -1718,13 +1725,18 @@ final class GameControls extends View implements SensorEventListener {
     private void weaponDown(int id,float x,float y,long time) {
         if(weaponId>=0||!input.down(id,x,y,0,TouchInput.PASSIVE,time))return;
         weaponId=id;weaponPicker=false;weaponSwipe=0;weaponSwiped=false;pickerRow=-1;pickerStep=0;weaponX=weaponLastX=x;weaponY=weaponLastY=y;
-        reload.radial=reloadRadial;reload.doubleTap=reloadDoubleTap;
+        reload.radial=reloadRadial||weaponSwitch;reload.doubleTap=reloadDoubleTap;
         reload.down(x,y,time);
         // Short hold. The HUD radial's own icon frames no longer gate the selection.
         if(reload.wantsHold())postDelayed(weaponHold,Math.max(0,time+ReloadGesture.HOLD_MS-SystemClock.uptimeMillis()));
         haptic(HapticFeedbackConstants.VIRTUAL_KEY);
     }
     private void startPicker() {
+        if(weaponSwitch){
+            if(!input.hold(weaponId,TouchInput.WEAPON_LIST)){cancelWeapon();return;}
+            weaponPicker=true;haptic(HapticFeedbackConstants.LONG_PRESS);
+            weaponStick(weaponLastX,weaponLastY);invalidate();return;
+        }
         boolean plasmid=(vehicleFlags&IOS_ACTIVE_PLASMID)!=0;
         if((reload.holdMatured(plasmid,dp)&ReloadGesture.OPENED)==0){cancelWeapon();return;}
         // The shoulder is chosen before the press, so the first edge opens the aimed wheel.
@@ -1736,13 +1748,14 @@ final class GameControls extends View implements SensorEventListener {
     }
     private void weaponMove(float x,float y) {
         weaponLastX=x;weaponLastY=y;
+        if(weaponSwitch&&weaponPicker){weaponStick(x,y);return;}
         reload.move(x,y,dp,(vehicleFlags&IOS_ACTIVE_PLASMID)!=0);
         if(reload.open()) {
             input.stick(reload.stickX(),reload.stickY());
             weaponPicker=true;return;
         }
         // The wheel uses the finger as its stick. A swipe must not cycle or cancel the hold.
-        if(reloadRadial)return;
+        if(reloadRadial||weaponSwitch)return;
         float dx=x-weaponX,dy=y-weaponY;
         if(Math.hypot(dx,dy)>ViewConfiguration.get(getContext()).getScaledTouchSlop())removeCallbacks(weaponHold);
         if(Math.abs(dx)>=Math.abs(dy)*1.4f) {
@@ -1759,12 +1772,27 @@ final class GameControls extends View implements SensorEventListener {
         }
     }
     private void weaponStick(float x,float y) {
+        if(weaponSwitch){
+            if((weaponSlots&PICKER_ACTIVE)==0)return;
+            float dy=y-weaponY;
+            int row=dy<-24*dp?0:dy>24*dp?1:-1;
+            int step=Math.max(-15,Math.min(15,Math.round((x-weaponX)/(48*dp))));
+            if(row==pickerRow&&step==pickerStep)return;
+            pickerRow=row;pickerStep=step;
+            if(row>=0&&GameActivity.nativeTouchWeapon(row==0?4:5,step+16,cursorContext))weaponTick();
+            return;
+        }
         // Painkiller's 116 dp radius and 32% dead zone; the native game owns the sectors.
         float radius=116*dp,dx=(x-weaponX)/radius,dy=(weaponY-y)/radius;
         if(Math.hypot(dx,dy)<.32f)dx=dy=0;
         input.stick(dx,dy);
     }
     private void weaponUp(float x,float y,long time) {
+        if(weaponSwitch&&weaponPicker){
+            removeCallbacks(weaponHold);weaponStick(x,y);
+            if((weaponSlots&PICKER_ACTIVE)!=0)GameActivity.nativeTouchWeapon(pickerRow>=0?6:7,15,cursorContext);
+            int id=weaponId;weaponId=-1;weaponPicker=false;reload.exit();input.up(id,x,y,time);return;
+        }
         removeCallbacks(weaponHold);
         float slop=ViewConfiguration.get(getContext()).getScaledTouchSlop();
         int flags=reload.up(x,y,time,slop,dp,(vehicleFlags&IOS_ACTIVE_PLASMID)!=0);
@@ -1774,7 +1802,7 @@ final class GameControls extends View implements SensorEventListener {
             input.stick(0,0);weaponPicker=false;input.up(id,x,y,time);return;
         }
         weaponPicker=false;
-        if(!reloadRadial)weaponMove(x,y);
+        if(!reloadRadial&&!weaponSwitch)weaponMove(x,y);
         input.up(id,x,y,time);
         if((flags&ReloadGesture.TOGGLE)!=0){input.pulse(TouchInput.ALT);return;}
         if((flags&ReloadGesture.RELOAD)!=0){
@@ -1825,12 +1853,27 @@ final class GameControls extends View implements SensorEventListener {
         haptic(HapticFeedbackConstants.CLOCK_TICK);
     }
     private void cancelWeapon() {
+        if(weaponSwitch&&weaponPicker&&(weaponSlots&PICKER_ACTIVE)!=0)GameActivity.nativeTouchWeapon(7,16,cursorContext);
         removeCallbacks(weaponHold);
         if((reload.exit()&ReloadGesture.CLOSED)!=0)GameActivity.nativeRadialAim(-1,0);
         if(weaponId>=0){input.stick(0,0);input.up(weaponId,weaponX,weaponY);}
         weaponId=-1;weaponPicker=false;invalidate();
     }
 
+    private boolean ammoButtonVisible() {
+        return ammoSwitchButton&&playing&&touchEnabled&&!editing&&(weaponSlots&HANDS_HOLDING)!=0&&
+            (weaponSlots&HANDS_MELEE)==0&&(vehicleFlags&CONTEXT_CINEMATIC)==0;
+    }
+    private float ammoButtonX(){return iosScheme()?getWidth()-300*uiScale*getHeight()/720f:300*uiScale*getHeight()/720f;}
+    private float ammoButtonY(){return iosScheme()?56*uiScale*getHeight()/720f:getHeight()-60*uiScale*getHeight()/720f;}
+    private boolean ammoButtonHit(float x,float y){return ammoButtonVisible()&&Math.hypot(x-ammoButtonX(),y-ammoButtonY())<=24*dp*scale;}
+    private void drawAmmoButton(Canvas canvas){
+        if(!ammoButtonVisible())return;
+        float x=ammoButtonX(),y=ammoButtonY(),r=24*dp*scale;
+        paint.setStyle(Paint.Style.FILL);paint.setColor((Math.round(opacity*255)<<24)|TouchIcons.BUTTON_RGB);canvas.drawCircle(x,y,r,paint);
+        paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth(dp);paint.setColor((Math.round(opacity*110)<<24)|0xFFFFFF);canvas.drawCircle(x,y,r,paint);
+        TouchIcons.draw(canvas,paint,TouchIcons.SWITCH,x,y,r,Math.round(Math.min(1,.35f+opacity)*255)<<24|0xFFFFFF);
+    }
     private float ammoHudTop() { return getHeight()-140*uiScale*getHeight()/720f; }
     private boolean ammoHit(float x,float y) {
         if(!playing||editing||(weaponSlots&HANDS_HOLDING)==0||(weaponSlots&HANDS_MELEE)!=0)return false;

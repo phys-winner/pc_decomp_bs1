@@ -254,7 +254,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
              FileOutputStream output = new FileOutputStream(temporary)) {
             byte[] buffer = new byte[16384];
             for (int count; (count = input.read(buffer)) != -1;) output.write(buffer, 0, count);
-            output.getFD().sync();
+            NativeProfile.syncBestEffort(output);
         }
         Files.move(temporary.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
     }
@@ -341,6 +341,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             }
             result = Float.toString(selectedFps());
             break;
+        case "reloadammolongpress":
         case "touchenabled":
         case "touchprompts":
         case "touchvitals":
@@ -376,6 +377,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         case "touchaimassist":
         case "touchstaticstick":
         case "reloaddoubletap":
+        case "ammoswitchbutton":
+        case "weaponswitch":
         case "reloadradial":
             if (value != null) {
                 if (!"0".equals(value) && !"1".equals(value)) return null;

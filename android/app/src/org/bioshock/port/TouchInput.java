@@ -10,7 +10,7 @@ final class TouchInput {
     static final int BOARD = 1024, HORN = 2048, BEST = 1 << 21;
     static final int WEAPON1 = 1 << 13, HERO = 1 << 23, FEIGN = 1 << 24, COMMAND = 1 << 12;
     /** BioShock HintButtonAlias (H) and the active weapon/plasmid radial shoulder. */
-    static final int TAUNT = 1 << 26, PICKER = 1 << 27;
+    static final int TAUNT = 1 << 26, PICKER = 1 << 27, WEAPON_LIST = 1 << 28;
     /** BioShock's native key map; legacy bit names above keep the JNI mask stable. */
     static final int RELOAD = HERO, HEAL = FEIGN, HACK = 1 << 25, RESCUE = HORN,
         HELP = COMMAND, LOG = 1 << 20, WALK = 1 << 22, AMMO_UP = BOARD, AMMO_DOWN = 1 << 19;
@@ -109,7 +109,7 @@ final class TouchInput {
 
     /** time: MotionEvent time in ms for look acceleration, -1 when unknown. */
     boolean down(int id, float px, float py, int action, int role, long time) {
-        if (id < 0 || find(id) >= 0 || !valid(px, py) || (action & 0xF0000000) != 0) return false;
+        if (id < 0 || find(id) >= 0 || !valid(px, py) || (action & 0xE0000000) != 0) return false;
         int slot = find(-1);
         if (slot < 0) return false;
         if (fixedStick && (role == MOVEMENT || (role == LOOK && fixedLookZone))) {
@@ -191,7 +191,7 @@ final class TouchInput {
     /** Change what an owned contact holds, e.g. the weapon button entering the picker. */
     boolean hold(int id, int action) {
         int slot = find(id);
-        if (slot < 0 || (action & 0xF0000000) != 0) return false;
+        if (slot < 0 || (action & 0xE0000000) != 0) return false;
         if (actions[slot] == action) return true;
         boolean picker = (actions[slot] & PICKER) != 0;
         actions[slot] = action;

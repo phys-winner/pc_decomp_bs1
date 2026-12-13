@@ -248,6 +248,30 @@ static void qa_crash_poll(void)
     *target = 0x51A5u;
 }
 
+#ifdef BIOSHOCK_PGO_GENERATE
+extern void __llvm_profile_set_filename(const char *);
+extern int __llvm_profile_write_file(void);
+static void pgo_dump_poll(void)
+{
+    static uint64_t last_check;
+    static unsigned sequence;
+    uint64_t now = void_monotonic_ns();
+    if (last_check && now - last_check < 1000000000ull) return;
+    last_check = now;
+    const char *dir = void_data_dir();
+    if (!dir || !*dir) return;
+    char path[1200];
+    snprintf(path, sizeof path, "%s/pgo-dump-now", dir);
+    if (unlink(path)) return;
+    snprintf(path, sizeof path, "%s/pgo-%d-%u.profraw", dir, (int)getpid(), ++sequence);
+    __llvm_profile_set_filename(path);
+    int rc = __llvm_profile_write_file();
+    struct stat st;
+    long long bytes = stat(path, &st) ? -1 : (long long)st.st_size;
+    void_log("[pgo] dump %s rc=%d bytes=%lld", path, rc, bytes);
+}
+#endif
+
 void void_android_frame_presented(void)
 {
     if (!__atomic_load_n(&frame_ready, __ATOMIC_RELAXED)) {
@@ -255,6 +279,9 @@ void void_android_frame_presented(void)
         __atomic_store_n(&frame_ready, 1, __ATOMIC_RELEASE);
     }
     qa_crash_poll();
+#ifdef BIOSHOCK_PGO_GENERATE
+    pgo_dump_poll();
+#endif
     if (!collect_frame_times) return;
     static uint64_t last_present;
     uint64_t now = void_monotonic_ns();
@@ -562,7 +589,7 @@ JNIEXPORT jint JNICALL Java_org_bioshock_port_GameActivity_nativeStart(JNIEnv *e
         /* QA-only A/B switches: a private profile may carry perf-flags.env with
          * whitelisted KEY=VALUE lines. Ordinary profiles have no such file and
          * nothing here is a player setting. */
-        static const char *const allowed[] = { "BIOSHOCK_LEGACY_WAKE", "VOID_GUEST_CORES", "VOID_GUEST_PIN_EVERY",
+        static const char *const allowed[] = { "BIOSHOCK_GLES_DISCARD", "BIOSHOCK_GLES_CLEARTIME", "BIOSHOCK_LEGACY_WAKE", "VOID_GUEST_CORES", "VOID_GUEST_PIN_EVERY", "VOID_GUEST_CORE_FIGHT", "VOID_GUEST_CORE_POOL",
                                                "BIOSHOCK_THREAD_SNAPSHOT", "BIOSHOCK_SPIN_HINT",
                                                "BIOSHOCK_MACHINE_STATS", "BIOSHOCK_WAIT_RELEASE_FIRST",
                                                "BIOSHOCK_ENGINE_SINGLE_CORE",

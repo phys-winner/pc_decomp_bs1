@@ -1885,7 +1885,7 @@ static int vk_init_inner(r10_device *d)
     d24s8_ok = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
     r10_vulkan_backend.bc_supported = bc_ok;
     r10_vulkan_backend.pack_formats =
-        (texture_format_ok(VK_FORMAT_ASTC_4x4_UNORM_BLOCK) && texture_format_ok(VK_FORMAT_ASTC_4x4_SRGB_BLOCK) ? R10_PACK_ASTC : 0) |
+        (gpu_features.textureCompressionASTC_LDR && texture_format_ok(VK_FORMAT_ASTC_4x4_UNORM_BLOCK) && texture_format_ok(VK_FORMAT_ASTC_4x4_SRGB_BLOCK) ? R10_PACK_ASTC : 0) |
         (texture_format_ok(VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK) && texture_format_ok(VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK) ? R10_PACK_ETC2 : 0);
     R10_LOG("Vulkan: textureCompressionBC %u (BC3 sRGB features %08X), ASTC LDR %u, ETC2 %u; converted pack formats %d%s",
             gpu_features.textureCompressionBC, bc_features, gpu_features.textureCompressionASTC_LDR, gpu_features.textureCompressionETC2,
@@ -1924,6 +1924,7 @@ static void warm_stop(void);
 static void pipe_shutdown(void);
 static void vk_shutdown(r10_device *d)
 {
+    r10_pack_mask_totals();
     (void)d;
     warm_stop();
     pipe_shutdown();
@@ -1940,7 +1941,7 @@ static VkFormat store_format(const r10_resource *r, int *decoded, int *converted
     *decoded = *converted = 0;
     if (f->kind == R10_FMT_BC && r->converted) {
         *converted = 1;
-        if (r10_pack_family() == R10_PACK_ETC2) return f->srgb ? VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK : VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK;
+        if (r->converted != R10_CONVERTED_BC1_ASTC && r10_pack_family() == R10_PACK_ETC2) return f->srgb ? VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK : VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK;
         return f->srgb ? VK_FORMAT_ASTC_4x4_SRGB_BLOCK : VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
     }
     if (f->kind == R10_FMT_BC && !vk_samples(f)) { *decoded = 1; return f->srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM; }

@@ -10,6 +10,7 @@
  * (research/d3d10-census.md: the scene object's +48 viewport and +52 render device, the render
  * device's back buffer size at +548/+552). */
 #include "host.h"
+#include <float.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -287,11 +288,18 @@ WINAPI_EXPORT("d3dx9_33.dll", D3DXVec3Normalize, 2)
     if (!out || !in || !void_vm_readable(in, 12) || !void_vm_writable(out, 12)) return 0;
     float v[3];
     memcpy(v, GPTR(in), sizeof v);
-    float length = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-    if (length == 0.0f || !isfinite(length)) {
+    float square = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    if (!(square >= FLT_EPSILON * FLT_EPSILON)) {
         memset(GPTR(out), 0, 12);
-        return 0;
+        return out;
     }
+    if (isinf(square)) {
+        /* D3DX33's reciprocal-square-root refinement yields indefinite. */
+        uint32_t indefinite = 0xffc00000u;
+        for (unsigned i = 0; i < 3; ++i) memcpy(GPTR(out + 4u * i), &indefinite, 4);
+        return out;
+    }
+    float length = sqrtf(square);
     float scale = 1.0f / length;
     for (unsigned i = 0; i < 3; ++i) v[i] *= scale;
     memcpy(GPTR(out), v, sizeof v);

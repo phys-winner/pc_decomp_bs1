@@ -289,3 +289,165 @@ void r10_bc_decode(int bc, int snorm, const uint8_t *src, uint32_t width, uint32
         }
     }
 }
+
+/* Direct BC1 -> ASTC LDR, single partition CEM 8, 8-bit RGB endpoints.
+ * QUANT_4 retains four-colour palettes; QUANT_3 retains midpoint palettes.
+ * Explicit opaque mode may fit a QUANT_8 line to an index-3 black palette;
+ * otherwise index 3 is rejected so source punch-through alpha is preserved. */
+static void bc1_astc_bits(uint8_t *dst, unsigned at, unsigned n, unsigned value)
+{
+    for (unsigned b = 0; b < n; ++b)
+        dst[(at + b) / 8] |= (uint8_t)(((value >> b) & 1u) << ((at + b) & 7));
+}
+
+/* ASTC five-trit ISE permutation, indexed t0+3*t1+9*t2+27*t3+81*t4.
+ * From astcenc_integer_sequence.cpp, Arm, Apache-2.0 (reference/astcenc/LICENSE.txt).
+ * QUANT_3 has no binary low bits: the 2,2,1,2,1 trit fragments are contiguous.
+ * The final one-trit group takes only its first two bits. */
+static const uint8_t bc1_astc_trits[243] = {
+    0, 1, 2, 4, 5, 6, 8, 9, 10, 16, 17, 18, 20, 21, 22, 24, 25, 26,
+    3, 7, 15, 19, 23, 27, 12, 13, 14, 32, 33, 34, 36, 37, 38, 40, 41, 42,
+    48, 49, 50, 52, 53, 54, 56, 57, 58, 35, 39, 47, 51, 55, 59, 44, 45, 46,
+    64, 65, 66, 68, 69, 70, 72, 73, 74, 80, 81, 82, 84, 85, 86, 88, 89, 90,
+    67, 71, 79, 83, 87, 91, 76, 77, 78, 128, 129, 130, 132, 133, 134, 136, 137, 138,
+    144, 145, 146, 148, 149, 150, 152, 153, 154, 131, 135, 143, 147, 151, 155, 140, 141, 142,
+    160, 161, 162, 164, 165, 166, 168, 169, 170, 176, 177, 178, 180, 181, 182, 184, 185, 186,
+    163, 167, 175, 179, 183, 187, 172, 173, 174, 192, 193, 194, 196, 197, 198, 200, 201, 202,
+    208, 209, 210, 212, 213, 214, 216, 217, 218, 195, 199, 207, 211, 215, 219, 204, 205, 206,
+    96, 97, 98, 100, 101, 102, 104, 105, 106, 112, 113, 114, 116, 117, 118, 120, 121, 122,
+    99, 103, 111, 115, 119, 123, 108, 109, 110, 224, 225, 226, 228, 229, 230, 232, 233, 234,
+    240, 241, 242, 244, 245, 246, 248, 249, 250, 227, 231, 239, 243, 247, 251, 236, 237, 238,
+    28, 29, 30, 60, 61, 62, 92, 93, 94, 156, 157, 158, 188, 189, 190, 220, 221, 222,
+    31, 63, 127, 159, 191, 255, 252, 253, 254,
+};
+
+static unsigned bc1_astc_byte(float v)
+{
+    return v < 0 ? 0u : v > 255 ? 255u : (unsigned)(v + 0.5f);
+}
+
+/* Principal-axis initialization followed by alternating discrete-weight and
+ * least-squares endpoint fits. Every channel zero throughout the input block
+ * is constrained to zero at both endpoints, independent of the fit. */
+static void bc1_astc_fit(const uint8_t colours[4][4], uint32_t indices,
+                          uint8_t endpoints[2][3], unsigned weights[16])
+{
+    static const unsigned uq[8] = { 0, 9, 18, 27, 37, 46, 55, 64 };
+    float p[16][3], mean[3] = {0}, cov[3][3] = {{0}}, direction[3] = {0};
+    unsigned nonzero[3] = {0};
+    for (unsigned i = 0; i < 16; ++i)
+        for (unsigned c = 0; c < 3; ++c) {
+            p[i][c] = colours[(indices >> (2 * i)) & 3][c];
+            mean[c] += p[i][c] / 16; nonzero[c] |= (unsigned)p[i][c];
+        }
+    for (unsigned i = 0; i < 16; ++i)
+        for (unsigned c = 0; c < 3; ++c)
+            for (unsigned k = 0; k < 3; ++k) cov[c][k] += (p[i][c]-mean[c])*(p[i][k]-mean[k]);
+    unsigned axis = cov[1][1] > cov[0][0] ? 1 : 0;
+    if (cov[2][2] > cov[axis][axis]) axis = 2;
+    direction[axis] = 1;
+    for (unsigned iteration = 0; iteration < 12; ++iteration) {
+        float next[3] = {0}, norm = 0;
+        for (unsigned c = 0; c < 3; ++c) {
+            for (unsigned k = 0; k < 3; ++k) next[c] += cov[c][k] * direction[k];
+            float v = next[c] < 0 ? -next[c] : next[c]; if (v > norm) norm = v;
+        }
+        if (norm < 0.000001f) break;
+        for (unsigned c = 0; c < 3; ++c) direction[c] = next[c] / norm;
+    }
+    float norm = 0, lo = 1e30f, hi = -1e30f;
+    for (unsigned c = 0; c < 3; ++c) norm += direction[c] * direction[c];
+    for (unsigned i = 0; i < 16; ++i) {
+        float t = 0; for (unsigned c = 0; c < 3; ++c) t += direction[c]*(p[i][c]-mean[c]);
+        t /= norm; if (t < lo) lo = t; if (t > hi) hi = t;
+    }
+    float e[2][3];
+    for (unsigned c = 0; c < 3; ++c) { e[0][c]=mean[c]+lo*direction[c]; e[1][c]=mean[c]+hi*direction[c]; }
+    for (unsigned iteration = 0; iteration < 5; ++iteration) {
+        float aa=0, ab=0, bb=0, ya[3]={0}, yb[3]={0};
+        for (unsigned i = 0; i < 16; ++i) {
+            float best = 1e30f; unsigned chosen = 0;
+            for (unsigned q = 0; q < 8; ++q) {
+                float t=uq[q]/64.0f, error=0;
+                for (unsigned c = 0; c < 3; ++c) {
+                    float delta=p[i][c]-((1-t)*e[0][c]+t*e[1][c]); error+=delta*delta;
+                }
+                if (error < best) { best=error; chosen=q; }
+            }
+            weights[i]=chosen; float t=uq[chosen]/64.0f, u=1-t;
+            aa+=u*u; ab+=u*t; bb+=t*t;
+            for (unsigned c = 0; c < 3; ++c) { ya[c]+=u*p[i][c];yb[c]+=t*p[i][c]; }
+        }
+        float det=aa*bb-ab*ab;
+        if (det > 0.000001f)
+            for (unsigned c = 0; c < 3; ++c) {
+                e[0][c]=(ya[c]*bb-yb[c]*ab)/det; e[1][c]=(yb[c]*aa-ya[c]*ab)/det;
+            }
+        /* Fit the quantised endpoints actually stored, not unconstrained floats. */
+        for (unsigned c = 0; c < 3; ++c)
+            for (unsigned j = 0; j < 2; ++j) e[j][c]=nonzero[c] ? (float)bc1_astc_byte(e[j][c]) : 0;
+    }
+    for (unsigned j = 0; j < 2; ++j)
+        for (unsigned c = 0; c < 3; ++c) endpoints[j][c]=(uint8_t)bc1_astc_byte(e[j][c]);
+    /* Re-select after the last endpoint update. */
+    for (unsigned i = 0; i < 16; ++i) {
+        float best=1e30f;
+        for (unsigned q=0;q<8;++q) {
+            float error=0,t=uq[q]/64.0f;
+            for (unsigned c=0;c<3;++c) { float delta=p[i][c]-((1-t)*e[0][c]+t*e[1][c]); error+=delta*delta; }
+            if (error<best) { best=error;weights[i]=q; }
+        }
+    }
+}
+
+int r10_bc1_astc_mode(const uint8_t *src, size_t blocks, uint8_t *dst, int opaque, size_t *approximated)
+{
+    if (approximated) *approximated = 0;
+    if (!src && blocks) return 0;
+    for (size_t block = 0; block < blocks; ++block, src += 8) {
+        uint16_t a=(uint16_t)(src[0]|src[1]<<8), b=(uint16_t)(src[2]|src[3]<<8);
+        uint32_t indices=(uint32_t)src[4]|(uint32_t)src[5]<<8|(uint32_t)src[6]<<16|(uint32_t)src[7]<<24;
+        int three=a<=b, black=three && ((indices & (indices >> 1) & 0x55555555u) != 0);
+        if (black && !opaque) return 0;
+        if (black && approximated) ++*approximated;
+        if (!dst) continue;
+        uint8_t colours[4][4], endpoints[2][3]; unsigned weights[16];
+        bc_colors(src,colours,1);
+        unsigned maximum=black ? 7 : three ? 2 : 3;
+        if (black) bc1_astc_fit(colours,indices,endpoints,weights);
+        else {
+            for (unsigned c=0;c<3;++c) { endpoints[0][c]=colours[0][c];endpoints[1][c]=colours[1][c]; }
+            static const unsigned four[4]={0,3,1,2}, trit[4]={0,2,1,0};
+            for (unsigned i=0;i<16;++i) weights[i]=(three?trit:four)[(indices>>(2*i))&3];
+        }
+        int swap=endpoints[0][0]+endpoints[0][1]+endpoints[0][2] > endpoints[1][0]+endpoints[1][1]+endpoints[1][2];
+        if (swap) for (unsigned i=0;i<16;++i) weights[i]=maximum-weights[i];
+        uint8_t *out=dst+block*16;memset(out,0,16);
+        bc1_astc_bits(out,0,11,black?0x53:three?0x51:0x42);
+        bc1_astc_bits(out,13,4,8);
+        for (unsigned c=0;c<3;++c) {
+            bc1_astc_bits(out,17+16*c,8,endpoints[swap][c]);
+            bc1_astc_bits(out,25+16*c,8,endpoints[!swap][c]);
+        }
+        if (three && !black) {
+            /* 3 full groups and a one-trit tail: 24 + 2 = 26 weight bits. */
+            for (unsigned group=0;group<4;++group) {
+                unsigned code=0,mult=1,n=group==3?1:5;
+                for (unsigned i=0;i<n;++i) { code+=weights[group*5+i]*mult;mult*=3; }
+                unsigned packed=bc1_astc_trits[code];
+                for (unsigned bit=0;bit<(n==1?2:8);++bit)
+                    bc1_astc_bits(out,127-(group*8+bit),1,(packed>>bit)&1);
+            }
+        } else {
+            unsigned bits=black?3:2;
+            for (unsigned i=0;i<16;++i)
+                for (unsigned bit=0;bit<bits;++bit) bc1_astc_bits(out,127-(bits*i+bit),1,(weights[i]>>bit)&1);
+        }
+    }
+    return 1;
+}
+
+int r10_bc1_astc(const uint8_t *src, size_t blocks, uint8_t *dst)
+{
+    return r10_bc1_astc_mode(src, blocks, dst, 0, NULL);
+}

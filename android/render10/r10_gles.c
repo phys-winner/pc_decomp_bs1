@@ -63,6 +63,27 @@ static EGLSurface egl_surface = EGL_NO_SURFACE, egl_pbuffer = EGL_NO_SURFACE;
 static EGLConfig egl_config;
 static uint32_t egl_window_serial;
 static int window_mode;
+static int window_swap_queried, window_swap_preserved;
+static int gles_discard = -1, gles_cleartime = -1;
+static uint64_t discard_presents, discard_invalidations;
+static struct {
+    uint64_t frames, clears, bind_ns, bind_max, clear_ns, clear_max, worst_ns;
+    GLuint worst_tex;
+    uint32_t worst_w, worst_h, worst_fmt;
+} cleartime;
+
+static void gles_perf_switches(void)
+{
+    if (gles_discard < 0) gles_discard = r10_env_int("BIOSHOCK_GLES_DISCARD", 0, 0, 1);
+    if (gles_cleartime < 0) gles_cleartime = r10_env_int("BIOSHOCK_GLES_CLEARTIME", 0, 0, 1);
+}
+
+static uint64_t cleartime_now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
 
 static struct {
     int buffer_storage, clip_distance, depth_clamp, s3tc, rgtc, astc, norm16, anisotropic, srgb_decode;
@@ -126,6 +147,7 @@ static int follow_window(void)
     eglMakeCurrent(egl_display, egl_pbuffer, egl_pbuffer, egl_context);
     if (egl_surface != EGL_NO_SURFACE) eglDestroySurface(egl_display, egl_surface);
     egl_surface = EGL_NO_SURFACE;
+    window_swap_queried = 0;
     egl_window_serial = serial;
     if (void_android_window_ack) void_android_window_ack(serial);
     if (!window) {
@@ -760,6 +782,7 @@ static int gles_init_inner(r10_device *d)
     }
     const EGLint pb[] = { EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE };
     egl_pbuffer = eglCreatePbufferSurface(egl_display, egl_config, pb);
+    window_swap_queried = 0;
     if (window) egl_surface = eglCreateWindowSurface(egl_display, egl_config, (EGLNativeWindowType)window, NULL);
     EGLSurface s = egl_surface != EGL_NO_SURFACE ? egl_surface : egl_pbuffer;
     if (!eglMakeCurrent(egl_display, s, s, egl_context)) {
@@ -781,7 +804,10 @@ static int gles_init_inner(r10_device *d)
     caps.s3tc_srgb = strstr(ext, "GL_EXT_texture_compression_s3tc_srgb") != NULL;
     caps.dxt1 = strstr(ext, "GL_EXT_texture_compression_dxt1") != NULL;
     caps.rgtc = strstr(ext, "GL_EXT_texture_compression_rgtc") != NULL;
-    caps.astc = strstr(ext, "GL_KHR_texture_compression_astc_ldr") != NULL;
+    GLint es_major = 0, es_minor = 0;
+    glGetIntegerv(GL_MAJOR_VERSION, &es_major); glGetIntegerv(GL_MINOR_VERSION, &es_minor);
+    caps.astc = strstr(ext, "GL_KHR_texture_compression_astc_ldr") != NULL ||
+                es_major > 3 || (es_major == 3 && es_minor >= 2);
     /* The converted pack (r10_pack.c): ASTC with the extension, ETC2 is core in OpenGL ES 3.0. */
     r10_gles_backend.pack_formats = (caps.astc ? R10_PACK_ASTC : 0) | R10_PACK_ETC2;
     caps.norm16 = strstr(ext, "GL_EXT_texture_norm16") != NULL;
@@ -846,6 +872,7 @@ static int gles_init_inner(r10_device *d)
 
 static void gles_shutdown(r10_device *d)
 {
+    r10_pack_mask_totals();
     (void)d;
     gl_warm_stop();
     release_warm_programs();
@@ -910,7 +937,7 @@ static void texture_create(r10_resource *r, gl_res *g)
     g->base_level = 0;
     if (f->kind == R10_FMT_BC && r->converted) {
         /* The converted pack's blocks (r10_pack.c): COMPRESSED_[SRGB8_ALPHA8_]ASTC_4x4 or [S]RGBA8_ETC2_EAC. */
-        int etc2 = r10_pack_family() == R10_PACK_ETC2;
+        int etc2 = r->converted != R10_CONVERTED_BC1_ASTC && r10_pack_family() == R10_PACK_ETC2;
         g->internal = etc2 ? (f->srgb ? 0x9279u : 0x9278u) : (f->srgb ? 0x93D0u : 0x93B0u);
         g->format = g->type = 0;
         g->compressed = g->converted = 1;
@@ -2214,18 +2241,39 @@ static void clear_prepare(void)
 
 static void gles_clear_rtv(r10_device *d, r10_view *v, const float color[4])
 {
+    gles_perf_switches();
     gl_current();
+    uint64_t bind_start = gles_cleartime ? cleartime_now_ns() : 0;
     GLuint fbo = view_fbo(&v, 1, NULL);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+    uint64_t bind_ns = gles_cleartime ? cleartime_now_ns() - bind_start : 0;
     gpu_timer_frame(d, 0);
     bound_fbo = 0xFFFFFFFFu;
     clear_prepare();
     glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     float c[4] = { color[0], color[1], color[2], color[3] };
+    uint64_t clear_start = gles_cleartime ? cleartime_now_ns() : 0;
     if (v->fmt->is_int) {
         GLuint u[4] = { (GLuint)color[0], (GLuint)color[1], (GLuint)color[2], (GLuint)color[3] };
         glClearBufferuiv(GL_COLOR, 0, u);
     } else glClearBufferfv(GL_COLOR, 0, c);
+    if (gles_cleartime) {
+        uint64_t clear_ns = cleartime_now_ns() - clear_start;
+        ++cleartime.clears;
+        cleartime.bind_ns += bind_ns;
+        cleartime.clear_ns += clear_ns;
+        if (bind_ns > cleartime.bind_max) cleartime.bind_max = bind_ns;
+        if (clear_ns > cleartime.clear_max) cleartime.clear_max = clear_ns;
+        if (bind_ns + clear_ns > cleartime.worst_ns) {
+            cleartime.worst_ns = bind_ns + clear_ns;
+            cleartime.worst_tex = ((gl_view *)v->be)->tex;
+            cleartime.worst_w = v->res->desc.width >> v->first_mip;
+            cleartime.worst_h = v->res->desc.height >> v->first_mip;
+            if (!cleartime.worst_w) cleartime.worst_w = 1;
+            if (!cleartime.worst_h) cleartime.worst_h = 1;
+            cleartime.worst_fmt = v->format;
+        }
+    }
     d->st.dirty |= R10_DIRTY_TARGETS | R10_DIRTY_SCISSOR | R10_DIRTY_VIEWPORT;
 }
 
@@ -2382,6 +2430,14 @@ static uint32_t gles_present(r10_device *d, r10_resource *bb, uint32_t interval)
     gl_current();
     gpu_timer_frame(d, 1);
     if (!follow_window()) return DXGI_STATUS_OCCLUDED_;
+    gles_perf_switches();
+    if (!window_swap_queried) {
+        EGLint behavior = EGL_BUFFER_DESTROYED;
+        EGLBoolean queried = eglQuerySurface(egl_display, egl_surface, EGL_SWAP_BEHAVIOR, &behavior);
+        window_swap_preserved = queried && behavior == EGL_BUFFER_PRESERVED;
+        window_swap_queried = 1;
+        R10_LOG("gles window: swap_behavior=%s discard=%d", window_swap_preserved ? "preserved" : "destroyed", gles_discard);
+    }
     gl_res *g = res_be(bb);
     EGLint w = 0, h = 0;
     eglQuerySurface(egl_display, egl_surface, EGL_WIDTH, &w);
@@ -2393,7 +2449,24 @@ static uint32_t gles_present(r10_device *d, r10_resource *bb, uint32_t interval)
     glDisablei(GL_BLEND, 0); glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glViewport(0, 0, w, h);
     glClearColor(0, 0, 0, 1);
+    if (gles_discard && window_swap_preserved) {
+        GLenum color = GL_COLOR;
+        glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &color);
+        ++discard_invalidations;
+    }
     glClear(GL_COLOR_BUFFER_BIT);
+    if (gles_discard && !(++discard_presents % 600))
+        R10_LOG("gles discard: presents=%llu invalidations=%llu", (unsigned long long)discard_presents,
+                (unsigned long long)discard_invalidations);
+    if (gles_cleartime && ++cleartime.frames == 300) {
+        double divisor = cleartime.clears ? (double)cleartime.clears * 1000.0 : 1000.0;
+        R10_LOG("cleartime frames=%llu clears=%llu bind_us(avg/max)=%.3f/%.3f clear_us(avg/max)=%.3f/%.3f worst_target=%u %ux%u fmt=%u",
+                (unsigned long long)cleartime.frames, (unsigned long long)cleartime.clears,
+                cleartime.bind_ns / divisor, cleartime.bind_max / 1000.0,
+                cleartime.clear_ns / divisor, cleartime.clear_max / 1000.0,
+                cleartime.worst_tex, cleartime.worst_w, cleartime.worst_h, cleartime.worst_fmt);
+        memset(&cleartime, 0, sizeof cleartime);
+    }
     int32_t x, y, vw, vh;
     r10_fit(bb->desc.width, bb->desc.height, (uint32_t)w, (uint32_t)h, &x, &y, &vw, &vh);
     glViewport(x, y, vw, vh);

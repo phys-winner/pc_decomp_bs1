@@ -13,9 +13,11 @@ void void_texture_cache_init(const char *game);
 void void_crt_native_init(void);
 void void_bioshock_settings_register(void);
 void void_bioshock_render_register(void);
+void r10_pack_mask_totals(void);
 
 void void_process_exit(uint32_t code, int run_detach)
 {
+    r10_pack_mask_totals(); /* _exit below bypasses the renderer's atexit summary. */
     if (run_detach) void_modules_detach_all(1);
     void_log("[bioshock] process exit %u", code);
     void_log_flush();

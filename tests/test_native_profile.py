@@ -7,6 +7,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
+from tests.java_profile import profile_sources
 
 import pefile
 from unicorn import Uc, UC_ARCH_X86, UC_MODE_32, UC_HOOK_CODE
@@ -19,6 +20,42 @@ JAVA = ROOT / "android/app/src/org/bioshock/port"
 
 
 class NativeProfileTest(unittest.TestCase):
+    def test_sync_failure_is_optional_but_other_io_errors_propagate(self):
+        source = (JAVA / "NativeProfile.java").read_text(encoding="utf-8")
+        method = function(source, "static void syncBestEffort(")
+        program = r'''
+package org.bioshock.port;
+import java.io.*;
+class FileOutputStream {
+    IOException failure; int calls;
+    FileOutputStream getFD(){return this;}
+    void sync() throws IOException {++calls;if(failure!=null)throw failure;}
+}
+public class SyncCheck {
+    /* METHOD */
+    public static void main(String[] args) throws Exception {
+        FileOutputStream output=new FileOutputStream();
+        syncBestEffort(output);assert output.calls==1;
+        output.failure=new SyncFailedException("unsupported");
+        syncBestEffort(output);assert output.calls==2;
+        IOException expected=new IOException("write failure");output.failure=expected;
+        try {syncBestEffort(output);throw new AssertionError("I/O error swallowed");}
+        catch(IOException actual){assert actual==expected;}
+    }
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="bioshock-sync-") as temporary:
+            folder = Path(temporary)
+            probe = folder / "SyncCheck.java"
+            probe.write_text(program.replace("/* METHOD */", method), encoding="utf-8")
+            # Only the logging stub is needed: the production method is tested above with a failing descriptor.
+            support = profile_sources(folder)[1:]
+            java = Path(os.environ["JAVA_HOME"]) / "bin"
+            for command in ([str(java / "javac.exe"), "--release", "8", "-d", str(folder), str(probe), *support],
+                            [str(java / "java.exe"), "-ea", "-cp", str(folder), "org.bioshock.port.SyncCheck"]):
+                result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_original_graphics_matcher_recognizes_stock_low_seed(self):
         inputs = json.loads((ROOT / "config/inputs.json").read_text(encoding="utf-8"))
         raw = (Path(inputs["source_root"]) / "Builds/Release/Bioshock.exe").read_bytes()
@@ -289,7 +326,7 @@ public class NativeProfileCheck {
             else:
                 (boundary / "AppData").symlink_to(outside, target_is_directory=True)
             java = Path(os.environ.get("JAVA_HOME", "C:/Portable/jdk-24.0.1")) / "bin"
-            for command in ([str(java / "javac.exe"), "--release", "8", "-encoding", "UTF-8", "-d", str(folder), str(probe), str(JAVA / "NativeProfile.java")],
+            for command in ([str(java / "javac.exe"), "--release", "8", "-encoding", "UTF-8", "-d", str(folder), str(probe), *profile_sources(folder)],
                             [str(java / "java.exe"), "-ea", "-cp", str(folder), "org.bioshock.port.NativeProfileCheck", str(folder), str(ROOT / "build/localization/Builds/Release/Default.ini")]):
                 result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

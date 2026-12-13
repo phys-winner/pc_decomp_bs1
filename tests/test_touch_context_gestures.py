@@ -42,12 +42,13 @@ public class ContextGestureCheck {
         static boolean nativeTouch(float a,float b,float c,float d,int held,long context){return true;}
     }
     static class Capture implements TouchInput.Sink {
-        int held,use,hack,ammo,resets;float mx,my,look;
+        int held,use,hack,ammo,reloads,resets;float mx,my,look;
         public void submit(float x,float y,float dx,float dy,int mask){
             int pressed=mask&~held;
             if((pressed&TouchInput.USE)!=0)++use;
             if((pressed&TouchInput.HACK)!=0)++hack;
             if((pressed&TouchInput.AMMO_DOWN)!=0)++ammo;
+            if((pressed&TouchInput.RELOAD)!=0)++reloads;
             held=mask;mx=x;my=y;look+=Math.abs(dx)+Math.abs(dy);
         }
         public boolean stick(float x,float y){return true;}
@@ -80,6 +81,8 @@ public class ContextGestureCheck {
     void scoresDown(int id,float x,float y,long time){}void scoresUp(float x,float y,long time){}
     boolean scrubStart(int id,float x,boolean b){return false;}void scrubMove(float x){}void scrubUp(float x,float y,long time){}
     boolean vitalsHit(float x,float y){return false;}boolean weaponBarHit(float x,float y){return false;}
+    boolean ammoButtonHit(float x,float y){return false;}
+    boolean reloadAmmoLongPress=true;
     boolean ammoHit(float x,float y){return x>=800&&y<=100;}
     boolean movementZone(float x,float y){return x<400;}
     void offer(int bit,String en,String ru){}void markHint(int bit){}
@@ -119,9 +122,9 @@ public class ContextGestureCheck {
         assert g.input.moveX()>0&&g.input.moveY()<0&&g.capture.look==0;
         g.runPending();g.pointerMove(7,910,80,6090);g.pointerUp(7,910,80,6120);
         assert g.capture.ammo==0&&g.capture.use==0&&g.capture.hack==0;g.neutral();g.clean();
-        // An unchanged ammo hold keeps the existing next-ammo action, only once.
+        // An unchanged ammo hold keeps the existing next-ammo action, only once, when the setting is enabled.
         g.pointerDown(8,850,50,7000);g.runPending();g.pointerUp(8,850,50,7450);g.runPending();
-        assert g.capture.ammo==1&&g.capture.use==0&&g.capture.hack==0;g.neutral();g.clean();
+        assert g.capture.ammo==1&&g.capture.reloads==0&&g.capture.use==0&&g.capture.hack==0;g.neutral();g.clean();
         // No target means a center touch is just a camera contact.
         g.vehicleFlags=0;g.pointerDown(9,500,300,8000);g.runPending();g.pointerUp(9,500,300,8100);
         assert g.capture.use==0&&g.capture.hack==0;g.neutral();

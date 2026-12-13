@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from tests.java_profile import profile_sources
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -72,7 +73,7 @@ public class PreferencesCheck {
             folder = Path(temporary)
             source = folder / "PreferencesCheck.java"
             source.write_text(program, encoding="utf-8")
-            subprocess.run([java / "javac.exe", "--release", "8", "-d", folder,
+            subprocess.run([java / "javac.exe", "--release", "8", "-d", folder, *profile_sources(folder),
                             ROOT / "android/app/src/org/bioshock/port/PortPreferences.java", source], check=True)
             subprocess.run([java / "java.exe", "-ea", "-cp", folder,
                             "org.bioshock.port.PreferencesCheck", folder], check=True)
@@ -96,7 +97,7 @@ public class PreferencesFpsCheck {
         with tempfile.TemporaryDirectory(prefix="bioshock-fps-prefs-") as temporary:
             source = Path(temporary) / "PreferencesFpsCheck.java"
             source.write_text(program, encoding="utf-8")
-            subprocess.run([java / "javac.exe", "--release", "8", "-d", temporary,
+            subprocess.run([java / "javac.exe", "--release", "8", "-d", temporary, *profile_sources(temporary),
                             ROOT / "android/app/src/org/bioshock/port/PortPreferences.java", source], check=True)
             subprocess.run([java / "java.exe", "-ea", "-cp", temporary,
                             "org.bioshock.port.PreferencesFpsCheck", temporary], check=True)

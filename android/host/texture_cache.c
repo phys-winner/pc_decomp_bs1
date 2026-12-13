@@ -166,6 +166,28 @@ const utx_entry *void_texture_cache_find(uint32_t format,uint32_t w,uint32_t h,u
     cache_maybe_log(cache_now()); pthread_mutex_unlock(&stats_lock);
     return reason?NULL:e;
 }
+/* Recover the full source chain when streaming supplies a lower mip first.
+ * Never infer a chain by reading backwards without checking mapped bounds and
+ * an indexed parent whose original payload contains this exact suffix. */
+const utx_entry *void_texture_cache_chain(const utx_entry *e, uint32_t w, uint32_t h,
+                                         uint32_t levels, uint32_t level)
+{
+    if (!pack || !e || level >= levels || e->dxt != 1) return NULL;
+    uint64_t prefix = 0;
+    uint32_t ww = w, hh = h;
+    for (uint32_t i = 0; i < level; ++i) {
+        prefix += utx_level_size(0x31545844u, ww, hh);
+        ww = ww > 1 ? ww / 2 : 1; hh = hh > 1 ? hh / 2 : 1;
+    }
+    if (ww != e->width || hh != e->height || e->raw_offset < sizeof(tvtx_header) + prefix) return NULL;
+    uint64_t at = e->raw_offset - prefix, bytes = utx_level_size(0x31545844u, w, h);
+    if (at > pack_size || bytes > pack_size - at) return NULL;
+    const utx_entry *parent = utx_find(entries, count, utx_key(&tables, 0x31545844u, w, h, pack + at, (size_t)bytes));
+    if (!parent || parent->dxt != 1 || parent->width != w || parent->height != h || parent->levels < levels ||
+        parent->raw_offset != at || prefix > parent->raw_bytes || e->raw_bytes > parent->raw_bytes - prefix) return NULL;
+    return parent;
+}
+
 const uint8_t *void_texture_cache_raw(const utx_entry *e) { return pack+e->raw_offset; }
 const uint8_t *void_texture_cache_data(const utx_entry *e) { return pack+e->data_offset; }
 

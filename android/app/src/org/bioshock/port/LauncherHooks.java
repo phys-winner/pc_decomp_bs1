@@ -138,7 +138,7 @@ public final class LauncherHooks implements PortHooks {
         try (InputStream input = new FileInputStream(source); OutputStream output = new FileOutputStream(target)) {
             byte[] buffer = new byte[65536];
             for (int count; (count = input.read(buffer)) != -1;) output.write(buffer, 0, count);
-            ((FileOutputStream) output).getFD().sync();
+            NativeProfile.syncBestEffort((FileOutputStream) output);
         }
     }
 

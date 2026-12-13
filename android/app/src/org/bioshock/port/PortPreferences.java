@@ -98,7 +98,7 @@ final class PortPreferences {
         File temporary = new File(parent, file.getName() + ".tmp");
         try (FileOutputStream output = new FileOutputStream(temporary)) {
             values.store(output, "BioShock Android port");
-            output.getFD().sync();
+            NativeProfile.syncBestEffort(output);
         }
         Properties check = new Properties();
         try (FileInputStream input = new FileInputStream(temporary)) {

@@ -195,7 +195,7 @@ class GameActivity {
 class HapticFeedbackConstants { static final int VIRTUAL_KEY = 1; }
 class TouchLayout { static final int FIRE=0, ALT=1, WEAPON=2; static final float VITALS_LEFT=40;static final float[] VITALS_STAGE={36,16,312,92}; }
 class TouchInput {
-    static final int MOVEMENT=1, BUTTON=2, LOOK=3, USE=16, FIRE=1, ALT=2, RELOAD=1<<23, NEXT=64;
+    static final int MOVEMENT=1, BUTTON=2, LOOK=3, USE=16, FIRE=1, ALT=2, RELOAD=1<<23, NEXT=64, AMMO_DOWN=1<<19;
     int pulsed,held;
     void pulse(int action) { pulsed=action; }
     boolean down(int id,float x,float y,int bits,int role,long time) { held=bits;return true; }
@@ -210,7 +210,7 @@ public class IosSpriteCheck {
     final TouchInput input=new TouchInput();
     final boolean[] iosSwitchOnRelease=new boolean[8];
     int iosNextId=-1,iosSelectorRow,iosSelectorItems,iosSelectorSelected=-1;
-    boolean iosNextHeld,iosSelectorOpen,reloadRadial,reloadDoubleTap;
+    boolean iosNextHeld,iosSelectorOpen,reloadRadial,reloadDoubleTap,weaponSwitch;
     float[] iosSelectorRects=new float[12];
     long cursorContext=2;
     Runnable iosNextHold=/* HOLD */;
@@ -235,6 +235,7 @@ public class IosSpriteCheck {
     boolean handsAllow(int role) { return true; }
     void iosPause() { pauses++; }
     void haptic(int type) {}
+    boolean ammoButtonHit(float x,float y){return false;}
     void weaponDown(int id,float x,float y,long time) { weaponBegins++; }
     void weaponMove(float x,float y) {}
     void weaponUp(float x,float y,long time) { weaponEnds++; }

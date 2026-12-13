@@ -185,7 +185,7 @@ final class CrashReport {
     }
 
     private static final java.util.regex.Pattern SESSION_FACT = java.util.regex.Pattern.compile(
-        "^\\[(?:session\\]|perf-flags\\]|r10\\] (?:VULKAN_DRIVER|GLES|OpenGL|RENDERER_ACTIVE|Vulkan: .*\\bdriver\\b))");
+        "^\\[(?:session\\]|perf-flags\\]|cores\\] core_fight=|r10\\] (?:VULKAN_DRIVER|GLES|OpenGL|RENDERER_ACTIVE|Vulkan: .*\\bdriver\\b))");
 
     /** What the session ran on, from the start of bioshock.log: SessionLog's header and how the previous
      *  session ended, the GPU, driver and renderer (r10), QA switches. */
@@ -445,7 +445,7 @@ final class CrashReport {
                 byte[] buffer = new byte[16384];
                 int count;
                 while ((count = contents.read(buffer)) != -1) out.write(buffer, 0, count);
-                out.getFD().sync();
+                NativeProfile.syncBestEffort(out);
             }
             Files.move(temporary.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         } finally {

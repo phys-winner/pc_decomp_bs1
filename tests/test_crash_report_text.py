@@ -5,6 +5,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
+from tests.java_profile import profile_sources
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -163,6 +164,7 @@ class CrashReportTextTest(unittest.TestCase):
                 path.write_text(text, encoding="utf-8")
                 sources.append(str(path))
             sources.append(str(ROOT / "android/app/src/org/bioshock/port/CrashReport.java"))
+            sources.extend(profile_sources(folder))
             classes = folder / "classes"
             library = folder / "libfixture.so"
             elf_with_build_id(library, bytes.fromhex("0123456789abcdef0011223344556677deadbeef"))

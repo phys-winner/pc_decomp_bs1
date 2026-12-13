@@ -38,8 +38,10 @@ const uint8_t *void_texture_cache_raw(const utx_entry *e);
 const uint8_t *void_texture_cache_data(const utx_entry *e);
 void void_texture_cache_done(const uint8_t *p, size_t bytes);   /* read and copied: the pages may leave the mapping */
 
+const utx_entry *void_texture_cache_chain(const utx_entry *e, uint32_t w, uint32_t h, uint32_t levels, uint32_t level);
 void void_texture_cache_prefault_time(uint64_t ns);
 static void pack_prefault(const uint8_t *data, size_t bytes);
+static void pack_mask_note(r10_resource *r, int astc);
 
 /* Restore/copy callers may already be mutating renderer state: preserve the
  * machine ownership there. Batch raw I/O with a hint, without unlocking. */
@@ -81,7 +83,7 @@ static uint32_t dxt_fourcc(int bc) { return bc == 1 ? 0x31545844u : bc == 2 ? 0x
 
 void r10_pack_prepare(r10_device *d, r10_resource *r)
 {
-    r->pack_eligible = r->converted = 0;
+    r->pack_eligible = r->converted = r->mask_fallback = 0;
     r->pack_raw = NULL;
     const r10_format *f = r->fmt;
     if (!f || f->kind != R10_FMT_BC || f->bc < 1 || f->bc > 3 || !d->be->resource_store) return;
@@ -104,7 +106,7 @@ void r10_pack_release(r10_resource *r)
 {
     free(r->pack_raw);
     r->pack_raw = NULL;
-    r->pack_eligible = r->converted = 0;
+    r->pack_eligible = r->converted = r->mask_fallback = 0;
 }
 
 /* Back to the decoded storage, the levels it held rewritten from the pack's copy of their blocks; `skip` is a
@@ -112,6 +114,7 @@ void r10_pack_release(r10_resource *r)
 static void pack_restore(r10_device *d, r10_resource *r, uint32_t skip, const char *why)
 {
     if (!r->converted) return;
+    if (r->mask_fallback) pack_mask_note(r, 0);
     r->converted = 0;
     ++st.restores;
     if (!d->be->resource_store(d, r)) R10_LOG("pack: %ux%u %s: the decoded storage could not be created", r->desc.width,
@@ -219,12 +222,135 @@ static void pack_prefault(const uint8_t *data, size_t bytes)
 #endif
 }
 
+/* ETC2 RGB shares its intensity modifier between channels. A BC1 block with
+ * an identically zero channel and a varying other channel is independent mask
+ * data (RosieBody_ES is one example); recompression can light the zero mask.
+ * At least half the blocks must match to identify channel-mask data rather than isolated
+ * dark texels in a colour image. Select independent-channel storage, including old packs.
+ * Test endpoints rather than names, dimensions, or the actor's current colour. */
+static int pack_bc1_independent_mask(const uint8_t *raw, size_t blocks)
+{
+    const uint16_t masks[3] = { 0xf800, 0x07e0, 0x001f };
+    size_t independent = 0;
+    for (size_t i = 0; i < blocks; ++i, raw += 8) {
+        uint16_t a = (uint16_t)(raw[0] | raw[1] << 8);
+        uint16_t b = (uint16_t)(raw[2] | raw[3] << 8);
+        if (a == b) continue;
+        for (unsigned c = 0; c < 3; ++c)
+            if (!((a | b) & masks[c])) { ++independent; break; }
+    }
+    return blocks && independent * 2 >= blocks;
+}
+
+/* Once at orderly session exit; counters describe resource-chain decisions,
+ * including a later conservative downgrade after a pooled or partial write. */
+static uint64_t mask_astc_chains, mask_rgba_chains, mask_approximated_blocks;
+void r10_pack_mask_totals(void)
+{
+    static int logged;
+    if (logged || (!mask_astc_chains && !mask_rgba_chains)) return;
+    logged = 1;
+    R10_LOG("etc2 mask fallback: astc=%llu rgba8=%llu approx_blocks=%llu", (unsigned long long)mask_astc_chains,
+            (unsigned long long)mask_rgba_chains, (unsigned long long)mask_approximated_blocks);
+}
+static void pack_mask_note(r10_resource *r, int astc)
+{
+    static int registered;
+    unsigned choice = astc ? 1u : 2u;
+    if (r->mask_fallback == choice) return;
+    if (!registered) { atexit(r10_pack_mask_totals); registered = 1; }
+    if (r->mask_fallback == 1) --mask_astc_chains;
+    if (r->mask_fallback == 2) --mask_rgba_chains;
+    if (astc) ++mask_astc_chains; else ++mask_rgba_chains;
+    r->mask_fallback = (uint8_t)choice;
+}
+
+static int pack_astc_level(r10_device *d, r10_resource *r, uint32_t sub,
+                            uint32_t w, uint32_t h, const uint8_t *raw, int opaque)
+{
+    size_t count = (size_t)((w + 3) / 4) * ((h + 3) / 4);
+    uint8_t *encoded = (uint8_t *)malloc(count * 16);
+    if (!encoded) return 0;
+    size_t approximated = 0;
+    int ok = r10_bc1_astc_mode(raw, count, encoded, opaque, &approximated);
+    if (ok) mask_approximated_blocks += approximated;
+    if (ok) d->be->resource_update(d, r, sub, 0, 0, 0, w, h, 1, encoded, ((w + 3) / 4) * 16, (uint32_t)(count * 16));
+    free(encoded);
+    return ok;
+}
+
+/* A previously uploaded face/mip may originate in a different DDS chain.
+ * Its own cached format decides whether alpha may be discarded, never the
+ * current face's format. Unknown provenance preserves alpha conservatively. */
+static int pack_raw_opaque(uint32_t w, uint32_t h, const uint8_t *raw)
+{
+    const utx_entry *source = void_texture_cache_find(0x31545844u, w, h, 1, raw, ((w + 3) / 4) * 8);
+    return source && source->gl_format == TVTX_GL_ETC2_RGB8;
+}
+
+/* Decide on the complete indexed chain, even when streaming starts at a lower
+ * mip. All layers share storage; validate previously uploaded layers as well.
+ * Later incompatible writes restore the entire resource to RGBA8. */
+static int pack_mask_astc(r10_device *d, r10_resource *r, uint32_t sub, const utx_entry *e)
+{
+    const utx_entry *chain = void_texture_cache_chain(e, r->desc.width, r->desc.height, r->desc.mips, sub % r->desc.mips);
+    /* RGB8 is chosen only after the importer scans the entire source DDS for
+     * alpha. It guarantees an opaque chain even if key deduplication shortened
+     * its parent entry. All opaque BC1 palettes are now representable; validate
+     * available data and previously uploaded levels, retaining uniform storage.
+     * A later different/alpha-bearing pooled write still restores the resource. */
+    if (!chain && e->gl_format == TVTX_GL_ETC2_RGB8) chain = e;
+    const uint8_t *raw = chain ? void_texture_cache_raw(chain) : void_texture_cache_raw(e);
+    uint32_t w = chain ? chain->width : e->width, h = chain ? chain->height : e->height;
+    unsigned levels = chain ? chain->levels : 1;
+    int mask = r->converted == R10_CONVERTED_BC1_ASTC;
+    const uint8_t *at = raw;
+    for (unsigned l = 0; l < levels; ++l) {
+        size_t count = (size_t)((w + 3) / 4) * ((h + 3) / 4);
+        mask |= pack_bc1_independent_mask(at, count);
+        at += count * 8; w = w > 1 ? w / 2 : 1; h = h > 1 ? h / 2 : 1;
+    }
+    if (!mask) return 0; /* keep the original ETC2 path */
+    if (!chain || !(d->be->pack_formats & R10_PACK_ASTC) ||
+        !r10_bc1_astc_mode(raw, chain->raw_bytes / 8, NULL, chain->gl_format == TVTX_GL_ETC2_RGB8, NULL)) {
+        pack_mask_note(r, 0); return -1;
+    }
+    for (uint32_t s = 0; s < r->subresources; ++s) {
+        if (!r->pack_raw[s] || s == sub) continue;
+        uint32_t sw, sh, sd; r10_subresource_size(r, s, &sw, &sh, &sd);
+        if (!r10_bc1_astc_mode(r->pack_raw[s], (size_t)((sw + 3) / 4) * ((sh + 3) / 4), NULL,
+                              pack_raw_opaque(sw, sh, r->pack_raw[s]), NULL)) {
+            pack_mask_note(r, 0); return -1;
+        }
+    }
+    if (r->converted != R10_CONVERTED_BC1_ASTC) {
+        r->converted = R10_CONVERTED_BC1_ASTC;
+        if (!d->be->resource_store(d, r)) { pack_mask_note(r, 0); return -1; }
+        for (uint32_t s = 0; s < r->subresources; ++s) {
+            if (!r->pack_raw[s] || s == sub) continue;
+            uint32_t sw, sh, sd; r10_subresource_size(r, s, &sw, &sh, &sd);
+            if (!pack_astc_level(d, r, s, sw, sh, r->pack_raw[s], pack_raw_opaque(sw, sh, r->pack_raw[s]))) { pack_mask_note(r, 0); return -1; }
+        }
+    }
+    pack_mask_note(r, 1);
+    return 1;
+}
+
 /* The converted blocks of a pack entry into a level of a converted texture, which then holds that level's original. */
 static int pack_upload(r10_device *d, r10_resource *r, uint32_t sub, uint32_t w, uint32_t h, const utx_entry *e)
 {
     uint32_t bw = (w + 3) / 4, bh = (h + 3) / 4;
     const uint8_t *blocks = void_texture_cache_data(e);
     uint32_t count = bw * bh, bytes = count * R10_PACK_BLOCK_BYTES;
+    if (e->dxt == 1 && (e->gl_format == TVTX_GL_ETC2_RGB8 || e->gl_format == TVTX_GL_ETC2_RGBA8)) {
+        int choice = pack_mask_astc(d, r, sub, e);
+        if (choice < 0) return 0;
+        if (choice > 0) {
+            if (!pack_astc_level(d, r, sub, w, h, void_texture_cache_raw(e), e->gl_format == TVTX_GL_ETC2_RGB8)) return 0;
+            r->pack_raw[sub] = void_texture_cache_raw(e);
+            return 1;
+        }
+    } else if (r->converted == R10_CONVERTED_BC1_ASTC) return 0;
     struct timespec begin, end;
     clock_gettime(CLOCK_MONOTONIC, &begin);
     pack_prefault(blocks, e->gl_format == TVTX_GL_ETC2_RGB8 ? (size_t)count * 8 : bytes);
@@ -286,7 +412,7 @@ void r10_texture_copy(r10_device *d, r10_resource *dst, uint32_t dst_sub, uint32
         const uint8_t *raw = whole && src->pack_raw ? src->pack_raw[src_sub] : NULL;
         int same = raw && src->fmt && dst->fmt && src->fmt->kind == R10_FMT_BC && dst->fmt->kind == R10_FMT_BC &&
                    src->fmt->bc == dst->fmt->bc && dst->desc.usage != D3D10_USAGE_STAGING;
-        if (src->converted && dst->converted && whole) {
+        if (src->converted && src->converted == dst->converted && whole && same) {
             /* Both hold the pack's blocks: the copy keeps them, and the level remembers its source's original. */
             dst->pack_raw[dst_sub] = src->pack_raw[src_sub];
             ++st.copies;
@@ -299,7 +425,7 @@ void r10_texture_copy(r10_device *d, r10_resource *dst, uint32_t dst_sub, uint32
             if (dst->pack_raw) dst->pack_raw[dst_sub] = raw;
             ++st.level_copies;
             return;
-        } else if (!src->converted && dst->converted && same) {
+        } else if (dst->converted && same) {
             /* From a decoded texture whose level the pack has: the pack's converted copy of it. */
             pack_read_ahead(raw, (size_t)r10_format_row_pitch(dst->fmt, dw) * r10_format_rows(dst->fmt, dh));
             const utx_entry *e = pack_find(dst, dw, dh, raw, r10_format_row_pitch(dst->fmt, dw), 0);

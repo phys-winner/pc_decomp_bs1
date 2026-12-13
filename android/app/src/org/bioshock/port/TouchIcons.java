@@ -39,7 +39,9 @@ final class TouchIcons {
         canvas.save();
         canvas.translate(cx - 12 * s, cy - 12 * s);
         canvas.scale(s, s);
-        paint.setColor(color);
+        // Composite completed opaque geometry at the requested opacity.
+        int iconLayer = canvas.saveLayerAlpha(-3, -3, 27, 27, color >>> 24);
+        paint.setColor(color | 0xFF000000);
         paint.setStrokeWidth(2f); paint.setStrokeCap(Paint.Cap.ROUND); paint.setStrokeJoin(Paint.Join.ROUND);
         paint.setStyle(Paint.Style.STROKE);
         switch (icon) {
@@ -107,6 +109,7 @@ final class TouchIcons {
             line(canvas, paint, 9, 12, 15, 12); line(canvas, paint, 12, 5, 12, 19); break;
         default: break;
         }
+        canvas.restoreToCount(iconLayer);
         canvas.restore();
         paint.setStyle(style); paint.setStrokeWidth(stroke); paint.setStrokeCap(cap); paint.setStrokeJoin(join);
         paint.setColor(previous);

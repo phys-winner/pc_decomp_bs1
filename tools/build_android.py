@@ -11,6 +11,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_PGO_PROFILE = ROOT / "build/pgo/bioshock.profdata"
 SDK = Path(os.environ.get("ANDROID_SDK_ROOT", Path.home() / "AppData/Local/Android/Sdk"))
 LAUNCHER = next((path.resolve() for path in (Path(os.environ["PORT_LAUNCHER"]) if os.environ.get("PORT_LAUNCHER") else None,
                                               ROOT.parent / "launcher", ROOT / "android/launcher")
@@ -604,7 +605,29 @@ def parse_args(argv=None):
                         help="Keep the x87 stack of every body with a known depth in C locals (tools/x87_locals.py)")
     parser.add_argument("--x87-check", action="store_true",
                         help="With --x87-locals: report every rewritten body whose x87 window effect differs (RECOMP_PROTOCOL_CHECK)")
+    parser.add_argument("--cpu-tune", default="",
+                        help="perf A/B: add -mtune=<cpu> to generated/bioshock/functions_*.c only (ISA unchanged)")
+    parser.add_argument("--lto-host", action="store_true",
+                        help="perf A/B: ThinLTO for android/host and android/render10 C objects (not guest_mem.c)")
+    pgo = parser.add_mutually_exclusive_group()
+    pgo.add_argument("--pgo-generate", action="store_true", help="Instrument lifted BioShock TUs")
+    pgo.add_argument("--pgo-use", type=Path, metavar="FILE",
+                     help="Use a strict LLVM instrumentation profile (default: " + DEFAULT_PGO_PROFILE.relative_to(ROOT).as_posix() + ")")
+    pgo.add_argument("--no-pgo", action="store_true",
+                     help="Build lifted code without a profile (diagnostics, A/B or before retraining after a relift)")
     args = parser.parse_args(argv)
+    # --diagnostics traces two lifted TUs, which no longer match the trained profile: no default PGO there.
+    if not args.pgo_generate and not args.no_pgo and not args.diagnostics and args.pgo_use is None:
+        # Shipped builds use PGO by default (owner decision 2026-12-10). A missing or stale profile is an
+        # error, never a silent non-PGO build: retrain after any relift of generated/bioshock.
+        if not DEFAULT_PGO_PROFILE.is_file():
+            parser.error(f"default PGO profile not found: {DEFAULT_PGO_PROFILE}; "
+                         "train one with --pgo-generate or build with --no-pgo")
+        args.pgo_use = DEFAULT_PGO_PROFILE
+    if args.pgo_use:
+        args.pgo_use = args.pgo_use.resolve()
+        if not args.pgo_use.is_file():
+            parser.error(f"profile not found: {args.pgo_use}")
     if args.jobs < 1:
         parser.error("--jobs must be positive")
     if LAUNCHER is None:
@@ -658,6 +681,7 @@ def main():
     host_headers = sorted((ROOT / "android").rglob("*.h")) + [filtered_modules, ROOT / "reference/ut3/reference/dlmalloc/malloc.c", VK_SHADERS]
     host_headers.extend(LAUNCHER / "native" / name for name in launcher_headers)
     host_digest = digest_of(host_headers)
+    pgo_sha256 = sha(args.pgo_use) if args.pgo_use else None
     tasks = []
     generated_flags = common + ["-w", "-DRECOMP_GENERATED_CODE", "-DRECOMP_GUEST_STATE_SEPARATE",
                                 "-mllvm", "-basic-aa-separate-storage", "-include",
@@ -696,23 +720,41 @@ def main():
             flags = flags + ["-I" + str(generated)]
         if args.diagnostics and source in {generated / "bioshock/functions_0008.c", generated / "bioshock/functions_0021.c"}:
             flags = flags + ["-DRECOMP_TRACE"]
+        if args.cpu_tune and source.parent == generated / "bioshock" and source.name.startswith("functions_"):
+            flags = flags + ["-mtune=" + args.cpu_tune]
+        profiled = source.parent == generated / "bioshock" and source.match("functions_*.c")
+        if profiled and args.pgo_generate:
+            flags = flags + ["-fprofile-instr-generate"]
+        if profiled and args.pgo_use:
+            # -w hides even fatal profile diagnostics. Keep the two profile errors enabled.
+            flags = [flag for flag in flags if flag != "-w"] + [
+                "-Wno-everything", "-Werror=profile-instr-out-of-date", "-Werror=profile-instr-unprofiled",
+                "-fprofile-instr-use=" + args.pgo_use.as_posix()]
+        base_digest = generated_digest + (pgo_sha256.encode() if profiled and pgo_sha256 else b"")
         if source in x87_map:
             # The copy includes its module's headers by quoted name.
             flags = flags + ["-I" + str(source.parent)] + (["-DRECOMP_PROTOCOL_CHECK"] if args.x87_check else [])
             source = x87_map[source]
-        tasks.append((source, flags, generated_digest))
+        tasks.append((source, flags, base_digest))
     lifted_sources = {source for source, _, _ in tasks}
     ut3_only_host = {"touch_game.c", "touch_menu.c", "ui_hud.c", "ui_camera.c", "ui_list_scale.c", "loading.c"}
     host_flags = ["-I" + str(filtered), "-I" + str(LAUNCHER / "native")] + common + [
         "-std=gnu11", "-Wall", "-Wno-unused-function", "-Wno-unused-variable"]
+    if args.pgo_generate:
+        host_flags = host_flags + ["-DBIOSHOCK_PGO_GENERATE"]
     for source in sorted((ROOT / "android/host").glob("*.c")):
         if source.name in ut3_only_host:
             continue
         flags = list(host_flags)
         if source.name == "openal.c":
             flags.append("-Ireference/openal-soft/source/include")
+        # guest_mem.c defines an absolute asm symbol: it stays a regular object under --lto-host.
+        if args.lto_host and source.name != "guest_mem.c":
+            flags.append("-flto=thin")
         tasks.append((source, flags, host_digest))
     render_flags = host_flags + ["-Iandroid/render10", "-I" + str(VK_SHADERS.parent)]
+    if args.lto_host:
+        render_flags = render_flags + ["-flto=thin"]
     for source in sorted((ROOT / "android/render10").glob("*.c")):
         tasks.append((source, render_flags, host_digest))
 
@@ -783,6 +825,10 @@ def main():
         link = [str(clang), common[0], "-Wl,-z,max-page-size=16384", "-Wl,--build-id=sha1",
                 *(["-shared", "-Wl,-z,defs"] if args.shared else []), "@" + str(response),
                 "-lm", "-ldl", "-llog", "-landroid", "-lEGL", "-lGLESv3", "-laaudio", "-lz"]
+        if args.pgo_generate:
+            link += ["-fprofile-instr-generate"]
+        if args.lto_host:
+            link += ["-flto=thin", "-O2", "-Wl,--thinlto-jobs=1"]
         if args.shared:
             packed = link_shipping_library(link, out)
         else:
@@ -797,6 +843,9 @@ def main():
                "native_dependencies": {path.relative_to(ROOT).as_posix(): digest for path, digest in native_pinned.items()},
                "launcher_native_headers": launcher_headers,
                "x87_locals": x87_receipt,
+               "pgo": {"mode": "generate" if args.pgo_generate else "use" if args.pgo_use else None,
+                       "profdata_sha256": pgo_sha256},
+               "cpu_tune": args.cpu_tune or None, "lto_host": args.lto_host,
                "whole_game": "NOT YET VERIFIED"}
     out.with_suffix(".json").write_text(json.dumps(receipt, indent=2) + "\n")
     print(json.dumps(receipt, indent=2))

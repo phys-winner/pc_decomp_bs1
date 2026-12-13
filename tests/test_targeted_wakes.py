@@ -112,6 +112,7 @@ static void void_log(const char *format, ...) { (void)format; }
 static _Noreturn void void_fatal(const char *message) { fprintf(stderr, "fatal %s\n", message); abort(); }
 static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec; }
 static void pin_guest_thread(void) {}
+static void pin_guest_thread_epoch(void) {}
 static void suspend_checkpoint(void) {}
 static void hold_mark(int held) { (void)held; }
 static uint32_t void_thread_id(void) { return t_self->id; }

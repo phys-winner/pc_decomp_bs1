@@ -126,7 +126,7 @@ public class GameplayHintCheck extends Base{
     void release(){++releases;}void buildLayout(){layoutDirty=false;}void loadEditorStyle(){}
     void drawStick(Canvas c){}void drawControl(Canvas c,int id){}void drawEditorCaption(Canvas c,int id){}void drawPie(Canvas c){++pies;}
     void drawEditorInventory(Canvas c){}
-    boolean iosScheme(){return false;}void drawIos(Canvas c){}
+    boolean iosScheme(){return false;}void drawIos(Canvas c){}void drawAmmoButton(Canvas c){}
     void drawText(Canvas c,String s,float x,float y,float size,float max,int color){drawn.add(s);}
     void drawPill(Canvas c,float[]r,String s,boolean pressed){drawn.add(s);}
     /* PRODUCTION METHODS */
@@ -251,7 +251,7 @@ public class BioShockGestures {
     static final int PIE_ACTIONS=0,PIE_ABILITIES=1,PIE_TOOLS=2,PIE_CONTROL=-100,SEATS=-6,MORE_MAIN=-7,TOOLS=-9,
         SETTINGS=-3,MORE=-1,MODE=-2,KEYBOARD=-4,WEAPON=-5,CONTEXT_CINEMATIC=1<<12,CONTEXT_MOVEMENT_ONLY=1<<14;
     static final int IOS_ACTIVE_PLASMID=1<<28;
-    boolean reloadRadial,reloadDoubleTap;
+    boolean reloadRadial,reloadDoubleTap,weaponSwitch;
     final ReloadGesture reload=new ReloadGesture();
     boolean iosScheme(){return false;}
     static class Capture implements TouchInput.Sink {
@@ -335,6 +335,16 @@ public class BioShockGestures {
         g.weaponDown(40,100,100,0);g.weaponUp(100,100,80);assert g.capture.pressed==TouchInput.RELOAD;
         g.capture.pressed=0;g.weaponDown(41,100,100,120);g.weaponUp(100,100,180);
         assert g.capture.pressed==TouchInput.ALT&&g.capture.held==0;g.clean();g.reloadDoubleTap=false;
+        // The restored PC list uses Shift, selects either row, and never opens a shoulder radial.
+        g.weaponSwitch=true;g.weaponSlots=PICKER_ACTIVE;GameActivity.aimMode=-2;
+        g.weaponDown(60,100,100,0);assert g.pending;g.hold();
+        assert g.weaponPicker&&g.capture.held==TouchInput.WEAPON_LIST&&GameActivity.aimMode==-2;
+        g.weaponMove(196,60);assert GameActivity.phase==4&&GameActivity.slot==18;
+        g.weaponUp(196,60,500);assert GameActivity.phase==6&&g.capture.held==0&&!g.reload.paused();g.clean();
+        g.weaponDown(61,100,100,0);g.hold();g.weaponMove(52,160);
+        assert GameActivity.phase==5&&GameActivity.slot==15;
+        g.cancelWeapon();assert GameActivity.phase==7&&g.capture.held==0&&!g.weaponPicker;g.clean();
+        g.weaponSwitch=false;g.weaponSlots=0;
         g.reloadRadial=true;
         g.weaponDown(1,100,100,0);g.weaponUp(101,101,50);
         assert g.capture.pressed==TouchInput.RELOAD&&g.capture.held==0&&!g.pending;g.clean();
@@ -1221,7 +1231,7 @@ final class TouchCheck {
         sticks=c.sticks;assert t.stick(1,0)&&c.sticks==sticks&&t.stickX()==0;
         assert t.down(3,0,0,0,TouchInput.PASSIVE,-1)&&t.hold(3,TouchInput.PICKER);
         assert t.stick(1,0)&&t.hold(3,0)&&c.held==0&&t.stickX()==0;t.cancel();
-        assert !t.down(9,0,0,1<<28,TouchInput.BUTTON,-1)&&!t.hold(9,TouchInput.FIRE);
+        assert !t.down(9,0,0,1<<29,TouchInput.BUTTON,-1)&&!t.hold(9,TouchInput.FIRE);
         // Look acceleration follows finger speed in dp/ms, never the sample count.
         TouchInput a=new TouchInput(c);a.configure(100,1,1,false);a.density(1);
         a.down(1,0,0,0,TouchInput.LOOK,0);c.totalX=0;

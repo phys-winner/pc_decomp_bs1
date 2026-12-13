@@ -1230,7 +1230,7 @@ static void touch_actions_locked(uint32_t mask)
             static const uint8_t keys[32] = {
                 0,0,32,'C','E',0,0,27,0x77,0x78,'Q','L','M',
                 0x70,0x71,0x72,0x73,0x74,0x75,'B','T','Z',0xA2,
-                'R','F','V','H',0,0,0,0,0
+                'R','F','V','H',0,0xA0,0,0,0
             };
             if (keys[bit]) touch_key_locked(keys[bit], down);
         }

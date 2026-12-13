@@ -24,6 +24,18 @@ import java.util.Arrays;
 final class NativeProfile {
     interface Template { InputStream open() throws IOException; }
 
+    /**
+     * fsync as a durability hint only. Some vendor FUSE mounts of shared storage reject fsync
+     * (java.io.SyncFailedException "sync failed") although the data was written; failing the
+     * launch there blocked the game. Real write errors still surface from write()/close()/move.
+     */
+    static void syncBestEffort(FileOutputStream output) throws IOException {
+        try { output.getFD().sync(); }
+        catch (java.io.SyncFailedException unsupported) {
+            android.util.Log.w("BioShock", "fsync unavailable, continuing without it: " + unsupported.getMessage());
+        }
+    }
+
     private static File child(File parent, String name) throws IOException {
         File[] children = parent.listFiles();
         if (children == null) throw new IOException("Cannot read profile directory: " + parent);
@@ -74,7 +86,7 @@ final class NativeProfile {
         try {
             try (FileOutputStream output = new FileOutputStream(temporary.toFile())) {
                 output.write(configured);
-                output.getFD().sync();
+                syncBestEffort(output);
             }
             // No REPLACE_EXISTING: an existing original profile always wins.
             try { Files.move(temporary, target.toPath()); }
@@ -115,7 +127,7 @@ final class NativeProfile {
         try {
             try (FileOutputStream output = new FileOutputStream(temporary.toFile())) {
                 output.write(configured);
-                output.getFD().sync();
+                syncBestEffort(output);
             }
             if (!Arrays.equals(original, Files.readAllBytes(target.toPath())))
                 throw new IOException("Game configuration changed while updating fullscreen dimensions");
@@ -156,7 +168,7 @@ final class NativeProfile {
             Files.createFile(marker.toPath());
             created = true;
             try (FileOutputStream output = new FileOutputStream(marker, true)) {
-                output.getFD().sync();
+                syncBestEffort(output);
             }
         } catch (FileAlreadyExistsException existing) {
             if (!markerExists(marker, false)) throw existing;
@@ -182,7 +194,7 @@ final class NativeProfile {
             try (InputStream input = template.open(); FileOutputStream output = new FileOutputStream(temporary.toFile())) {
                 byte[] buffer = new byte[16384];
                 for (int count; (count = input.read(buffer)) != -1;) output.write(buffer, 0, count);
-                output.getFD().sync();
+                syncBestEffort(output);
             }
             // Existing engine progress always wins, including a file created during copying.
             try { Files.move(temporary, target.toPath()); }

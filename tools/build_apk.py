@@ -41,6 +41,20 @@ def x87_locals_decision(receipt, matched=True, allow_no_x87_locals=False):
         return False, message + " Rebuild with --x87-locals or use --allow-no-x87-locals for diagnostics."
     return True, None
 
+def pgo_decision(receipt, matched=True, allow_no_pgo=False, diagnostics=False):
+    """Return (allowed, warning) for a library's native-build PGO receipt state (PGO is the shipping default)."""
+    if not matched or not isinstance(receipt, dict) or "pgo" not in receipt:
+        return True, "Warning: PGO state is unknown for this library receipt."
+    pgo = receipt["pgo"] if isinstance(receipt["pgo"], dict) else {}
+    if pgo.get("mode") == "use" and pgo.get("profdata_sha256"):
+        return True, None
+    message = "Native library was built without a PGO profile (mode %s); refusing to package it." % pgo.get("mode")
+    if allow_no_pgo or diagnostics:
+        return True, "Warning: " + message + " Continuing because " + (
+            "--allow-no-pgo" if allow_no_pgo else "--diagnostics") + " was given."
+    return False, message + " Rebuild with the default --pgo-use profile or use --allow-no-pgo for diagnostics."
+
+
 def launcher_sources():
     sources = list((LAUNCHER / "android/src").rglob("*.java"))
     sources.extend(LAUNCHER / name for name in ("tools/launcher.py", "tools/shader_apk.py", "native/vulkan_probe.c",
@@ -167,6 +181,8 @@ def main():
     parser.add_argument("--library", type=Path, help="Use an already built libbioshock.so")
     parser.add_argument("--allow-no-x87-locals", action="store_true",
                         help="Allow a library built without x87 locals (diagnostics only)")
+    parser.add_argument("--allow-no-pgo", action="store_true",
+                        help="Allow a library built without the PGO profile (diagnostics, A/B only)")
     parser.add_argument("--output", type=Path, default=ROOT / "build/apk/bioshock.apk")
     parser.add_argument("--diagnostics", action="store_true", help="Package guest diagnostic instrumentation")
     parser.add_argument("--ios-ipa", type=Path, help="Extract the original controls from a local BioShock iOS 1.3.5 IPA")
@@ -191,6 +207,11 @@ def main():
     built = json.loads(receipt_path.read_text()) if receipt_path.is_file() else {}
     receipt_matches = built.get("sha256") == hashlib.sha256(data).hexdigest()
     allowed, warning = x87_locals_decision(built, receipt_matches, args.allow_no_x87_locals)
+    if warning:
+        print(warning, file=sys.stderr)
+    if not allowed:
+        parser.error(warning)
+    allowed, warning = pgo_decision(built, receipt_matches, args.allow_no_pgo, args.diagnostics)
     if warning:
         print(warning, file=sys.stderr)
     if not allowed:
@@ -297,7 +318,7 @@ def main():
     if sha(library) != library_receipt["source_library_sha256"] or sha(shipped_library) != library_receipt["library_sha256"]:
         raise ValueError("Source or shipping library changed during APK packaging")
     receipt = {"apk": str(out), "sha256": hashlib.sha256(out.read_bytes()).hexdigest(),
-               **library_receipt,
+               **library_receipt, "pgo": built.get("pgo"),
                "package": "org.bioshock.port", "native_dependencies": native_pins,
                "renderers": ["gles", "vulkan", "vulkan-turnip", "vulkan-panvk"],
                "min_sdk": min_sdk,

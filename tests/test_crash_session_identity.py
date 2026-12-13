@@ -3,6 +3,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from tests.java_profile import profile_sources
 from pathlib import Path
 from tests.test_crash_report_text import ROOT, STUBS
 from tests.test_session_log import SOURCES
@@ -72,6 +73,7 @@ class IdentityCheck {
                 path.write_text(text, encoding="utf-8")
                 sources.append(str(path))
             sources.append(str(ROOT / "android/app/src/org/bioshock/port/CrashReport.java"))
+            sources.extend(profile_sources(folder))
             java = Path(os.environ["JAVA_HOME"]) / "bin"
             classes = folder / "classes"
             for command in ([str(java / "javac.exe"), "--release", "8", "-encoding", "UTF-8", "-d", str(classes), *sources],

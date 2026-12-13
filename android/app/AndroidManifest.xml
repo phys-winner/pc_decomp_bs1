@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.bioshock.port"
-    android:versionCode="8" android:versionName="0.3.3-dev">
+    android:versionCode="10" android:versionName="1.0-release">
   <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="37" />
   <uses-feature android:glEsVersion="0x00030002" android:required="true" />
   <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
@@ -11,7 +11,7 @@
   <uses-permission android:name="android.permission.VIBRATE" />
   <!-- launcher:manifest -->
   <application android:label="BioShock" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher"
-      android:appCategory="game" android:debuggable="true" android:allowBackup="false"
+      android:appCategory="game" android:debuggable="false" android:allowBackup="false"
       android:extractNativeLibs="true" android:requestLegacyExternalStorage="true"
       android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
     <activity android:name="org.bioshock.port.GameActivity" android:exported="true" android:screenOrientation="sensorLandscape"

@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from tests.java_profile import profile_sources
 
 from tests.test_mobile_shaders import function
 from tests.host_environment import CLANG, environment
@@ -29,7 +30,7 @@ class GameActivity extends ActivityBase {
     static volatile GameActivity currentActivity;
     final ExecutorService settingsIO=Executors.newSingleThreadExecutor();
     final HandlerCheck handler=new HandlerCheck();
-    DisplayCheck displayManager;Object displayListener;Runnable progress;
+    DisplayCheck displayManager;Object displayListener;Runnable progress,frameRateUpdate;
     FpsOverlay fpsOverlay=new FpsOverlay();
     PortPreferences portPreferences;
     /* METHODS */
@@ -55,7 +56,7 @@ public class SettingsDestroyCheck {
             probe = folder / "SettingsDestroyCheck.java"
             probe.write_text(program.replace("/* METHODS */", methods), encoding="utf-8")
             java = Path(os.environ["JAVA_HOME"]) / "bin"
-            for command in ([str(java / "javac.exe"), "--release", "8", "-encoding", "UTF-8", "-d", str(folder), str(probe), str(JAVA / "PortPreferences.java")],
+            for command in ([str(java / "javac.exe"), "--release", "8", "-encoding", "UTF-8", "-d", str(folder), *profile_sources(folder), str(probe), str(JAVA / "PortPreferences.java")],
                             [str(java / "java.exe"), "-ea", "-cp", str(folder), "org.bioshock.port.SettingsDestroyCheck", str(folder)]):
                 result = subprocess.run(command, capture_output=True, text=True, timeout=30)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -269,6 +270,16 @@ public class NativePortCheck {
         assert a.portPreferences.getString("unrelated","").equals("keep");
         assert GameActivity.portSetting("editLayout","1").equals("1");
         assert a.controls.editors==0;a.handler.drain();assert a.controls.editors==1;
+        for(String key:new String[]{"ammoSwitchButton","reloadAmmoLongPress","weaponSwitch"}) {
+            String initial=key.equals("reloadAmmoLongPress")?"1":"0";
+            assert GameActivity.portSetting(key,null).equals(initial):key;
+            assert GameActivity.portSetting(key,"2")==null;
+            assert GameActivity.portSetting(key,"yes")==null;
+            assert GameActivity.portSetting(key,"1").equals("1");
+            assert new PortPreferences(a.files).getBoolean(key,false);
+            assert GameActivity.portSetting(key,"0").equals("0");
+            assert !new PortPreferences(a.files).getBoolean(key,true);
+        }
         PortPreferences reloaded=new PortPreferences(a.files);
         assert reloaded.getBoolean("mobileShaders",false) && reloaded.getString("renderer","").equals("vulkan-turnip");
         // Execute the real file-preparation methods: on -> off -> on, same persistent UI overlay.
@@ -299,7 +310,7 @@ public class NativePortCheck {
             probe = folder / "NativePortCheck.java"
             probe.write_text(program.replace("/* METHODS */", methods).replace("/* RENDERER_MODE */", renderer_mode), encoding="utf-8")
             java = Path(os.environ["JAVA_HOME"]) / "bin"
-            for command in ([str(java / "javac.exe"), "--release", "8", "-encoding", "UTF-8", "-d", str(folder), str(probe), str(JAVA / "PortPreferences.java"), str(JAVA / "TouchLayout.java")],
+            for command in ([str(java / "javac.exe"), "--release", "8", "-encoding", "UTF-8", "-d", str(folder), *profile_sources(folder), str(probe), str(JAVA / "PortPreferences.java"), str(JAVA / "TouchLayout.java")],
                             [str(java / "java.exe"), "-ea", "-cp", str(folder), "org.bioshock.port.NativePortCheck", str(folder)]):
                 result = subprocess.run(command, capture_output=True, text=True, timeout=60)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -402,7 +413,7 @@ public class LauncherRendererCheck {
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(content, encoding="utf-8")
                 paths.append(str(path))
-            for command in ([str(java / "javac.exe"), "--release", "8", "-encoding", "UTF-8", "-d", str(folder),
+            for command in ([str(java / "javac.exe"), "--release", "8", "-encoding", "UTF-8", "-d", str(folder), *profile_sources(folder),
                              str(JAVA / "LauncherHooks.java"), str(JAVA / "GameLanguage.java"), str(JAVA / "PortPreferences.java"), *paths],
                             [str(java / "java.exe"), "-ea", "-cp", str(folder), "org.bioshock.port.LauncherRendererCheck", str(folder)]):
                 result = subprocess.run(command, capture_output=True, text=True, timeout=30)

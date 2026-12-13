@@ -6,7 +6,7 @@ function PortSectionKeys(Page)
 {
    if(Page == 1) return ["fpsLimit","hdr","uiScale","playerFov","renderScale","upscaler","anisotropy","weaponFov"];
    if(Page == 3) return ["graphicsSettings","controlSettings","inputSettings","gameSettings"];
-   if(Page == 5) return ["physicsRate","cutsceneFps","fixScrounger","mouseRaw","cheats"];
+   if(Page == 5) return ["physicsRate","cutsceneFps","fixScrounger","mouseRaw","cheats","ammoSwitchButton","reloadAmmoLongPress","weaponSwitch"];
    if(Page == 6) return ["touchStickDeadZone","touchStickVisibility","touchStaticStick"];
    if(Page == 4) return ["touchScheme","touchWeaponBar","touchPrompts","touchUse","iosUiScale","haptic","hapticStrength","touchAimAssist","reloadDoubleTap","reloadRadial","touchVitals","padAimAssist"];
    return ["touchSensitivity","touchAcceleration","touchInvertY","touchGyro","touchGyroSensitivity","touchFireLook",
@@ -19,10 +19,12 @@ function PortSectionSplit(Page)
    if(Page == 2) return 6;
    if(Page == 1) return 4;
    if(Page == 4) return 6;
+   if(Page == 5) return 4;
    return 0;
 }
 function PortChoices(Key)
 {
+   if(Key == "ammoSwitchButton" || Key == "reloadAmmoLongPress" || Key == "weaponSwitch") return ["0","1"];
    if(Key == "touchStickVisibility") return ["0","1","2"];
    if(Key == "touchStaticStick" || Key == "touchWeaponBar" || Key == "reloadDoubleTap" || Key == "reloadRadial") return ["0","1"];
    if(Key == "renderer") return ["vulkan","vulkan-turnip","vulkan-panvk","gles"];
@@ -40,6 +42,9 @@ function PortChoices(Key)
 function PortCaption(Key)
 {
    var Value = _root.PortSliderValue(Key);
+   if(Key == "ammoSwitchButton") return _root.PortText("Ammo switch button: ","Кнопка смены патронов: ") + _root.PortBoolean(Value);
+   if(Key == "reloadAmmoLongPress") return _root.PortText("Ammo hold: switch+reload: ","Удержание патронов: смена+перезарядка: ") + _root.PortBoolean(Value);
+   if(Key == "weaponSwitch") return _root.PortText("Weapon switching: ","Смена оружия: ") + (Value == "1" ? _root.PortText("Weapon list","Список оружия") : _root.PortText("Current","Текущая"));
    if(Key == "touchStickDeadZone")
       return _root.PortText("Dead zone: ","Мёртвая зона: ") + (isNaN(Number(Value)) ? 12 : Math.round(Number(Value))) + "%";
    if(Key == "touchStickVisibility")

@@ -250,9 +250,9 @@ assert.deepEqual(Array.from(root.PortKeys),['graphicsSettings','controlSettings'
 assert.equal(root.PortCaption('gameSettings'),'Игра и исправления...');
 root.PortAdjust(0,1);root.PortAdjust(1,1);root.PortAdjust(2,1);root.PortAdjust(3,1);assert.deepEqual(routes,[1,2,4,5]);
 // Game and fixes: tweaks keep the original until chosen, the fixes default on (Java), exact values.
-root.PortShow(5);assert.deepEqual(Array.from(root.PortKeys),['physicsRate','cutsceneFps','fixScrounger','mouseRaw','cheats']);
+root.PortShow(5);assert.deepEqual(Array.from(root.PortKeys),['physicsRate','cutsceneFps','fixScrounger','mouseRaw','cheats','ammoSwitchButton','reloadAmmoLongPress','weaponSwitch']);
 assert.equal(root.PortPanel.Header,'ИГРА И ИСПРАВЛЕНИЯ');assert(root.PortPanel.Status.includes('60 Гц'));
-assert.equal(root.PortPanel.Row0._x,640);assert.equal(root.PortPanel.Row3._y,510);assert.equal(root.PortPanel.Row4._visible,true);
+assert.equal(root.PortPanel.Row0._x,410);assert.equal(root.PortPanel.Row3._y,480);assert.equal(root.PortPanel.Row4._visible,true);
 root.PortSet('physicsRate','30');assert.equal(root.PortPanel.Row0.Slider.Caption,'Физика: 30 Гц (оригинал)');
 root.PortAdjust(0,1);assert.deepEqual(calls.pop(),['PortSettings','physicsRate=60']);
 root.PortSet('physicsRate','60');assert.equal(root.PortCaption('physicsRate'),'Физика: 60 Гц');

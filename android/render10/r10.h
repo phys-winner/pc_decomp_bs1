@@ -194,7 +194,7 @@ typedef struct r10_resource {
      * keeps, per subresource, the pack's copy of the original BC blocks it holds (NULL: never written or not
      * in the pack), so a write the pack lacks can bring the texture back to the decoded storage without losing
      * a level, and a texture that left the pack still copies levels to and from converted ones. */
-    uint8_t pack_eligible, converted;
+    uint8_t pack_eligible, converted, mask_fallback; /* converted=2: direct BC1 ASTC; mask_fallback: logged choice */
     const uint8_t **pack_raw;
     void *be;                    /* backend object */
 } r10_resource;
@@ -404,6 +404,13 @@ typedef struct r10_backend {
 } r10_backend;
 
 int r10_shader_warm_progress(uint32_t *done, uint32_t *total);
+
+/* NULL dst validates; otherwise writes 16 ASTC bytes per 8-byte BC1 block. */
+int r10_bc1_astc(const uint8_t *src, size_t blocks, uint8_t *dst);
+/* opaque must reflect the complete chain's pack format, never a shader guess. */
+int r10_bc1_astc_mode(const uint8_t *src, size_t blocks, uint8_t *dst, int opaque, size_t *approximated);
+#define R10_CONVERTED_BC1_ASTC 2u
+void r10_pack_mask_totals(void); /* once at renderer shutdown (also registered at exit) */
 
 /* ------------------------------------------------------------------ converted texture pack (r10_pack.c) */
 enum { R10_PACK_ETC2 = 1, R10_PACK_ASTC = 2 };   /* the families of android/texconv/tvtx.h (TVTX_ETC2, TVTX_ASTC) */
