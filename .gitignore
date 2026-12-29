@@ -35,9 +35,12 @@
 /config/*
 !/config/inputs.example.json
 !/config/modules.example.json
+!/config/bioshock.supplemental.json
 !/docs/
 /docs/*
 !/docs/texture-cache.md
+!/docs/touch-controls.md
+!/docs/native-ports.md
 
 !/tools/
 /tools/**

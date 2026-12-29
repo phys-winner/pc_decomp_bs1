@@ -7,7 +7,8 @@ function PortSectionKeys(Page)
    if(Page == 1) return ["fpsLimit","hdr","uiScale","playerFov","renderScale","upscaler","anisotropy","weaponFov"];
    if(Page == 3) return ["graphicsSettings","controlSettings","inputSettings","gameSettings"];
    if(Page == 5) return ["physicsRate","cutsceneFps","fixScrounger","mouseRaw","cheats","ammoSwitchButton","reloadAmmoLongPress","weaponSwitch"];
-   if(Page == 6) return ["touchStickDeadZone","touchStickVisibility","touchStaticStick"];
+   if(Page == 6) return ["touchStickDeadZone","touchStickVisibility","touchStaticStick","padLookAcceleration",
+      "touchSwipeSwitch","touchContextUse","touchDiary"];
    if(Page == 4) return ["touchScheme","touchWeaponBar","touchPrompts","touchUse","iosUiScale","haptic","hapticStrength","touchAimAssist","reloadDoubleTap","reloadRadial","touchVitals","padAimAssist"];
    return ["touchSensitivity","touchAcceleration","touchInvertY","touchGyro","touchGyroSensitivity","touchFireLook",
       "touchScale","touchOpacity","touchLeftHanded","touchMore","editLayout","resetLayout"];
@@ -20,12 +21,14 @@ function PortSectionSplit(Page)
    if(Page == 1) return 4;
    if(Page == 4) return 6;
    if(Page == 5) return 4;
+   if(Page == 6) return 4;
    return 0;
 }
 function PortChoices(Key)
 {
    if(Key == "ammoSwitchButton" || Key == "reloadAmmoLongPress" || Key == "weaponSwitch") return ["0","1"];
    if(Key == "touchStickVisibility") return ["0","1","2"];
+   if(Key == "padLookAcceleration" || Key == "touchSwipeSwitch" || Key == "touchContextUse" || Key == "touchDiary") return ["0","1"];
    if(Key == "touchStaticStick" || Key == "touchWeaponBar" || Key == "reloadDoubleTap" || Key == "reloadRadial") return ["0","1"];
    if(Key == "renderer") return ["vulkan","vulkan-turnip","vulkan-panvk","gles"];
    if(Key == "fpsLimit") return _root.PortFpsChoices;
@@ -52,6 +55,10 @@ function PortCaption(Key)
          _root.PortText("Hidden","Скрыт") : (Number(Value) == 2 ? _root.PortText("Always","Всегда") :
             _root.PortText("While touching","При касании")));
    if(Key == "touchStaticStick") return _root.PortText("Fixed stick: ","Фиксированный стик: ") + _root.PortBoolean(Value);
+   if(Key == "padLookAcceleration") return _root.PortText("Right stick acceleration: ","Ускорение правого стика: ") + _root.PortBoolean(Value);
+   if(Key == "touchSwipeSwitch") return _root.PortText("Reload swipes: ","Свайпы по перезарядке: ") + _root.PortBoolean(Value);
+   if(Key == "touchContextUse") return _root.PortText("Contextual Use: ","Действие по ситуации: ") + _root.PortBoolean(Value);
+   if(Key == "touchDiary") return _root.PortText("Audio diary button: ","Кнопка аудиодневника: ") + _root.PortBoolean(Value);
    if(Key == "touchWeaponBar") return _root.PortText("Weapon selection: ","Выбор оружия: ") + _root.PortBoolean(Value);
    if(Key == "reloadDoubleTap") return _root.PortText("Double-tap reload: switch: ","Двойное касание: смена: ") + _root.PortBoolean(Value);
    if(Key == "reloadRadial") return _root.PortText("Hold reload: radial: ","Удержание: колесо: ") + _root.PortBoolean(Value);
@@ -226,7 +233,7 @@ function PortRender()
    {
       _root.PortPanel.Movement.Focus._visible = _root.PortMovementFocused;
       _root.PortPanel.Movement.Focus.gotoAndStop(2);
-      _root.PortPanel.Movement.Caption = _root.PortText("Movement stick...","Стик движения...");
+      _root.PortPanel.Movement.Caption = _root.PortText("Sticks and gestures...","Стики и жесты...");
    }
    if(_root.PortPage == 3)
    {
@@ -242,7 +249,9 @@ function PortRender()
    }
    else if(_root.PortPage == 6)
    {
-      _root.PortPanel.Header = _root.PortText("MOVEMENT STICK","СТИК ДВИЖЕНИЯ");
+      _root.PortPanel.Header = _root.PortText("STICKS AND GESTURES","СТИКИ И ЖЕСТЫ");
+      _root.PortPanel.ColumnLeft.Caption = _root.PortText("STICKS","СТИКИ");
+      _root.PortPanel.ColumnRight.Caption = _root.PortText("PORT LAYOUT","СХЕМА ПОРТА");
    }
    else if(_root.PortPage == 5)
    {
@@ -460,6 +469,14 @@ function PortAdjust(Row, Direction)
       "Стик работает, даже когда скрыт.");
    if(Key == "touchStaticStick") _root.PortStatus = _root.PortText("Turn off to start the stick where you touch.",
       "Если выключить, центр стика будет в точке касания.");
+   if(Key == "padLookAcceleration") _root.PortStatus = _root.PortText("Push the gamepad's right stick farther to turn faster.",
+      "Чем сильнее отклонён правый стик геймпада, тем быстрее поворот.");
+   if(Key == "touchSwipeSwitch") _root.PortStatus = _root.PortText("Swipe Reload sideways for weapons or vertically for plasmids. Swipe farther to skip items.",
+      "По кнопке перезарядки вбок — оружие, по вертикали — плазмиды. Длинный жест пропускает несколько предметов.");
+   if(Key == "touchContextUse") _root.PortStatus = _root.PortText("Show the Use button only near objects you can use or hack.",
+      "Кнопка действия видна только у объектов, с которыми можно взаимодействовать.");
+   if(Key == "touchDiary") _root.PortStatus = _root.PortText("Play the oldest unread audio diary. Move the button in the layout editor.",
+      "Воспроизвести первый непрослушанный дневник. Кнопку можно переместить в редакторе.");
    if(Key == "reloadDoubleTap") _root.PortStatus = _root.PortText("A quick second tap switches weapon and plasmid, like the switch button. One tap still reloads.",
       "Быстрое второе касание переключает оружие и плазмид, как кнопка смены. Одно касание перезаряжает.");
    if(Key == "touchWeaponBar") _root.PortStatus = _root.PortText("Port controls: the bottom tab chooses a weapon or plasmid.",

@@ -116,6 +116,7 @@ public class LifecycleCheck extends Base {
     final Runnable frameRateUpdate = this::applyFrameRate;
     final Preferences portPreferences = new Preferences();
     final Controls controls = new Controls();
+    final GamepadInput gamepad = new GamepadInput();
     final Status status = new Status();
     final DisplayManager displayManager = new DisplayManager();
     final Object displayListener = new Object();
@@ -152,6 +153,9 @@ public class LifecycleCheck extends Base {
     }
     static class DisplayManager { void unregisterDisplayListener(Object listener) { } }
     static class Overlay { void stop() { } }
+    static class GamepadInput {
+        void lookAcceleration(boolean enabled) { throw new AssertionError("gamepad update after destroy"); }
+    }
     static class Controls {
         int reloads, edits;
         void requestSettingsReload() { reloads++; }
@@ -176,6 +180,7 @@ public class LifecycleCheck extends Base {
         boolean fail;
         void save() throws IOException { saves++; if (fail) throw new IOException("save"); }
         boolean reloadIfChanged() throws IOException { reloads++; if (fail) throw new IOException("read"); return true; }
+        boolean getBoolean(String key, boolean fallback) { return fallback; }
         int getInt(String key, int fallback) { return key.equals("layoutRevision") ? 1 : 0; }
         void put(String key, int value) { }
     }

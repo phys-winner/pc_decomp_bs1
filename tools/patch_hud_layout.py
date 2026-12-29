@@ -116,15 +116,49 @@ def append_font_glyphs(font, glyphs):
             + font[bounds_at:metrics_end] + b"\x08\x00" * len(glyphs) + font[metrics_end:])
 
 
-def add_controller_glyphs(movie):
+def photo_backdrop(payload):
+    """Extend only the black sides of Cam_ScreenOverlay on BG frame 2.
+
+    The imported symbol has a transparent cutout for the actual photograph.
+    Its tilted Contents and the grade widget must retain their exact matrices.
+    Both pinned movies use a two-frame BG sprite with one Holder at depth 1.
+    """
+    ident, count = struct.unpack_from("<HH", payload)
+    holder = b"\x36\x01\x00" + struct.pack("<H", ident - 1) + bytes.fromhex("1be50464000100") + b"Holder\0"
+    original = tag_bytes(26, holder, True)
+    tail = original + tag_bytes(1, b"") + tag_bytes(0, b"")
+    if count != 2 or not payload.endswith(tail) or payload.count(original) != 1:
+        raise ValueError("Unexpected photo overlay placement")
+    # Twips relative to Holder, whose centre is at (481.5, 357.2) of
+    # the 960x720 safe area. Overlap the outer matte by at least 40 px.
+    # The transparent cutout ends inside +/- 420 px. Allow up to 32:9.
+    x, y, inner = 26800, 7400, 12000
+    contours = [[(lo, -y), (hi, -y), (hi, y), (lo, y)] for lo, hi in ((-x, -inner), (inner, x))]
+    # DefineShape: RECT (16 signed bits), one opaque black fill, no strokes.
+    bounds = (16 << 67 | (int.from_bytes(struct.pack(">hhhh", -x, x, -y, y), "big") << 3)).to_bytes(9, "big")
+    shape_id = 1000  # unused by either pinned HUD dictionary
+    shape = struct.pack("<H", shape_id) + bounds + b"\x01\x00\x00\x00\x00\x00" + glyph_shape(contours)
+    # Use the same translation as Holder, without its name or ratio.
+    sides = tag_bytes(26, struct.pack("<BHH", 6, 1, shape_id) + holder[5:10])
+    raised = tag_bytes(26, holder[:1] + b"\x02" + holder[2:], True)
+    return tag_bytes(2, shape) + tag_bytes(39, payload.replace(original, sides + raised))
+
+
+def add_controller_glyphs(movie, photo_sprite=None):
     glyphs = controller_glyphs()
     header, _, tags = parse(movie)
     output = bytearray(header)
+    found = 0
     for tag in tags:
         if tag["code"] == 48:
             output.extend(tag_bytes(48, append_font_glyphs(tag["payload"], glyphs), tag["long"]))
+        elif tag["code"] == 39 and struct.unpack_from("<H", tag["payload"])[0] == photo_sprite:
+            output.extend(photo_backdrop(tag["payload"]))
+            found += 1
         else:
             output.extend(tag["raw"])
+    if photo_sprite is not None and found != 1:
+        raise ValueError("Expected one photo background sprite")
     struct.pack_into("<I", output, 4, len(output))
     return b"CWS" + output[3:8] + zlib.compress(output[8:]) if movie[:3] == b"CWS" else bytes(output)
 
@@ -229,6 +263,8 @@ def patch(name, output):
             if body.count(needle) != 1:
                 raise ValueError(f"{name}: SetRes preimage changed ({needle})")
         patched = text.replace(body, "", 1) + "\n" + layout.read_text(encoding="utf-8") + "\n" + touch.read_text(encoding="utf-8")
+        if name == "HUDRadial.swf":
+            patched += "\n_root.PortRadialUseIcon = 1;\n"
         target = stage / "patch" / hits[0].relative_to(scripts)
         target.parent.mkdir(parents=True)
         target.write_text(patched, encoding="utf-8")
@@ -314,7 +350,7 @@ def patch(name, output):
         for marker in markers:
             if marker not in plain:
                 raise ValueError(f"{name}: missing {marker!r} after import")
-        output.write_bytes(add_controller_glyphs(data))
+        output.write_bytes(add_controller_glyphs(data, 421 if name == "HUDRadial.swf" else 457))
     receipt = {**identity, "sha256": digest(output), "bytes": output.stat().st_size, "script": hits[0].name,
                "gauge_script": gauges[0].name, "message_script": messages[0].name,
                "container_script": container_script_name,

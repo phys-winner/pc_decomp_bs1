@@ -8,6 +8,7 @@ import tempfile
 import unittest
 
 from tests.host_environment import CLANG, environment
+from tests.java_profile import profile_sources
 from tests.test_touch_controls import touch_input_source
 from tools.patch_native_settings import PORT_NAVIGATION
 
@@ -124,7 +125,7 @@ public class MovementInventoryCheck {
             check = Path(directory) / "MovementInventoryCheck.java"
             check.write_text(source, encoding="utf-8")
             subprocess.run([java / "javac.exe", "--release", "8", "-encoding", "UTF-8", "-d", directory,
-                            touch_input_source(directory), JAVA / "TouchLayout.java", JAVA / "PortPreferences.java",
+                            *profile_sources(directory), touch_input_source(directory), JAVA / "TouchLayout.java", JAVA / "PortPreferences.java",
                             JAVA / "InventoryBar.java", check], check=True)
             subprocess.run([java / "java.exe", "-ea", "-cp", directory,
                             "org.bioshock.port.MovementInventoryCheck"], check=True)
@@ -142,14 +143,22 @@ root._root=root;
 vm.runInNewContext(process.argv[1]+fs.readFileSync(process.argv[2],'utf8'),root);
 root.PortShow(2);assert(panel.Movement._visible);
 root.UIHighlightUp();root.UIHighlightRight();assert(panel.Movement.Focus._visible);
-root.AcceptOrSelect();assert.equal(root.PortPage,6);assert.equal(root.maxSelections,4);
+root.AcceptOrSelect();assert.equal(root.PortPage,6);assert.equal(root.maxSelections,8);
 assert(!panel.Movement._visible);assert.deepEqual(calls.pop(),['PortSettings','refreshMovement']);
-assert.deepEqual(Array.from(root.PortKeys),['touchStickDeadZone','touchStickVisibility','touchStaticStick']);
+assert.deepEqual(Array.from(root.PortKeys),['touchStickDeadZone','touchStickVisibility','touchStaticStick',
+  'padLookAcceleration','touchSwipeSwitch','touchContextUse','touchDiary']);
+assert(panel.Row0._x < panel.Row4._x && panel.Row0._y==panel.Row4._y);
 root.PortSet('touchStickDeadZone','0');assert.equal(panel.Row0.Slider.Caption,'Dead zone: 0%');
 root.PortSet('touchStickDeadZone','12');root.PortAdjust(0,1);
 assert.deepEqual(calls.pop(),['PortSettings','touchStickDeadZone=13']);
 root.PortSet('touchStickVisibility','1');assert(panel.Row1.Value.Caption.endsWith('While touching'));
-root.PortRussian=true;root.PortRender();assert.equal(panel.Header,'СТИК ДВИЖЕНИЯ');
+root.PortRussian=true;root.PortRender();assert.equal(panel.Header,'СТИКИ И ЖЕСТЫ');
+for (let i=3;i<7;i++) {
+  const key=root.PortKeys[i];
+  root.PortSet(key,'0');root.PortAdjust(i,1);
+  assert.deepEqual(calls.at(-2),['PortSettings',key+'=1']);
+  assert(root.PortStatus.length>15);
+}
 root.PortAdjust(1,1);assert.deepEqual(calls.at(-2),['PortSettings','touchStickVisibility=2']);
 root.CancelOrExit();assert.equal(root.PortPage,2);
 root._currentframe=7;root.PortShow(3);root.PortOpenMovement();assert.equal(root.PortPage,6);

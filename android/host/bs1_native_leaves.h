@@ -1,0 +1,17 @@
+/* Entry points of the pinned Classic executable. build_android.py also
+ * reads this list when routing the direct calls and the dispatch table. */
+BS1_RHI(109AF500, find16)
+BS1_RHI(10981300, guid_bits)
+BS1_RHI(109A8390, guid_number)
+BS1_RHI(10983110, guid_flag)
+BS1_RHI(109B5680, guid_post5)
+BS1_RHI(10981900, matrix_product)
+BS1_RHI(109A5090, matrix_copy)
+BS1_RHI(10979870, compare_fields)
+BS1_RHI(109798D0, compare_records)
+BS1_RHI(1099FB30, render_state)
+BS1_RHI(1094F200, memcmp_rhi)
+BS1_FLASH(10BF9DE0, flash_lookup28)
+BS1_FLASH(10BFC280, flash_lookup52)
+BS1_FLASH(10BF3BA0, flash_hash)
+BS1_AUDIO(10E9A54A, fmod_mp3)

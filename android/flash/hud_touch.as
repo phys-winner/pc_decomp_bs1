@@ -49,9 +49,15 @@ function PortPrompt(Type, Msg)
    }
    if(KeyStart >= 0 && Text.substring(Text.length - 1) == ")") Text = Text.substring(0,KeyStart);
    if(Mode == 4) return Text;
+   // HUDRadial already draws Button_A alongside actionLabel. Do not append
+   // a second private-use A to the localized string in the imported font.
+   if(Mode == 2 && Type == "UseFocus" && _root.PortRadialUseIcon == 1) return Text;
    var Russian = _root.PortTouchLanguage == "rus";
    var Hack = Type == "HackFocus" || Type == "GathererKillFocus";
    var Rescue = Type == "GathererSaveFocus";
+   // Russian action labels can resolve to the imported Cyrillic font, not
+   // the embedded HUD font with controller glyphs. Use normal letters there.
+   if(Mode == 2 && Russian) return Text + (Type == "UseFocus" ? " (A)" : Hack ? " (X)" : Rescue ? " (Y)" : " (RT)");
    // Private-use glyphs baked into both HUD movies by patch_hud_layout.py.
    if(Mode == 2) return Text + (Type == "UseFocus" ? " \uE063" : Hack ? " \uE064" : Rescue ? " \uE065" : " (RT)");
    if(Mode == 3)

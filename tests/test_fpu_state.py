@@ -33,13 +33,15 @@ class FpuStateTest(unittest.TestCase):
         for address, opcode, restore in ((0x1005469D, "dd7108", 0), (0x100546A9, "dd6108", 1)):
             self.assertEqual(pe.get_data(address - 0x10000000, 3), bytes.fromhex(opcode))
             text = "\n".join(CheckedLifter().lift_instruction(next(decoder.disasm(bytes.fromhex(opcode), address))))
-            self.assertIn(f"void_fpu_state((uint32_t)(ecx + 0x8), 0x{address:08X}u, {restore}, 0)", text)
+            self.assertIn(f"lift32_env(ADDR(ecx + 0x8), 0, {restore}, 1, 0x{address:08X}u)", text)
             self.assertNotIn("void_lift_trap", text)
         for opcode in ("66dd30", "66dd20"):
             text = "\n".join(CheckedLifter().lift_instruction(next(decoder.disasm(bytes.fromhex(opcode), 0x10000))))
-            self.assertIn(", 1);", text)
+            self.assertIn("lift32_env(ADDR(eax), 1,", text)
+            self.assertIn(", 1, 0x00010000u);", text)
         text = "\n".join(CheckedLifter().lift_instruction(next(decoder.disasm(bytes.fromhex("67dd30"), 0x10000))))
-        self.assertIn("void_lift_trap", text)
+        self.assertIn("lift32_env(ADDR((uint16_t)", text)
+        self.assertNotIn("void_lift_trap", text)
 
     def test_production_images_reset_restore_and_boundaries(self):
         header = (ROOT / "android/runtime/recomp_types.h").read_text(encoding="utf-8")

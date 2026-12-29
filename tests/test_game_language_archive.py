@@ -23,10 +23,36 @@ HARNESS = r"""
 package org.bioshock.port;
 
 import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 
 public final class LanguageProbe {
-    public static void main(String[] args) {
-        System.out.println(args[1] + " " + GameLanguage.missing(new File(args[0]), args[1], args[1]));
+    public static void main(String[] args) throws Exception {
+        File game = new File(args[0]);
+        if ("swap".equals(args[1])) {
+            Path index = new File(args[0] + ".zmi").toPath();
+            assert GameLanguage.firstMissing(game, "rus", "int") == null;
+            assert GameLanguage.missing(game, "rus", "rus").isEmpty();
+            assert GameLanguage.missing(game, "deu", "deu").size() == 26;
+            // Same mount, file size and timestamp, different archive fingerprint.
+            java.nio.file.attribute.FileTime time = Files.getLastModifiedTime(index);
+            long length = Files.size(index);
+            Files.copy(index.resolveSibling("next.zmi"), index, StandardCopyOption.REPLACE_EXISTING);
+            Files.setLastModifiedTime(index, time);
+            assert Files.size(index) == length;
+            assert GameLanguage.missing(game, "rus", "rus").size() == 26;
+            assert GameLanguage.missing(game, "deu", "deu").size() == 1;
+            Path text = new File(game, "Content/Localizeddeu.lbf").toPath();
+            Files.write(text, new byte[]{1});
+            assert GameLanguage.missing(game, "deu", "deu").isEmpty();
+            Files.delete(text);
+            assert GameLanguage.firstMissing(game, "deu", "int").endsWith("Localizeddeu.lbf");
+            Files.write(index, java.util.Arrays.copyOf(Files.readAllBytes(index), 48));
+            assert GameLanguage.missing(game, "deu", "deu").size() == 26;
+            return;
+        }
+        System.out.println(args[1] + " " + GameLanguage.missing(game, args[1], args[1]));
     }
 }
 """
@@ -39,19 +65,19 @@ def russian_files():
     return files
 
 
-def write_index(path, names):
+def write_index(path, names, fingerprint=bytes(32), sidecar=()):
     """ZMI1 as StoredArchive.writeIndex writes it: header, then one record per file (little endian)."""
     with path.open("wb") as out:
-        out.write(struct.pack("<4sIQ", b"ZMI1", len(names), 123456789) + bytes(32))
+        out.write(struct.pack("<4sIQ", b"ZMI1", len(names), 123456789) + fingerprint)
         for i, name in enumerate(names):
             encoded = name.encode("utf-8")
-            out.write(struct.pack("<QQIIQH", 4096 * (i + 1), 1000 + i, 0x1234, 0, 0, len(encoded)) + encoded)
+            out.write(struct.pack("<QQIIQH", 4096 * (i + 1), 1000 + i, 0x1234, int(name in sidecar), 0, len(encoded)) + encoded)
 
 
 @unittest.skipUnless(shutil.which("javac") and shutil.which("java"), "needs a JDK")
 class GameLanguageArchiveTest(unittest.TestCase):
     def run_probe(self, classes, folder, language):
-        result = subprocess.run(["java", "-cp", str(classes), "org.bioshock.port.LanguageProbe", str(folder), language],
+        result = subprocess.run(["java", "-ea", "-cp", str(classes), "org.bioshock.port.LanguageProbe", str(folder), language],
                                 capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout.strip()
@@ -77,6 +103,9 @@ class GameLanguageArchiveTest(unittest.TestCase):
             names = [name.upper() if i % 3 == 0 else name.replace("/", "\\") if i % 3 == 1 else name for i, name in enumerate(files)]
             write_index(work / "mount-bioshock-game.zmi", ["Builds/Release/Bioshock.exe"] + names)
             self.assertEqual(self.run_probe(classes, sidecar, "rus"), "rus []")
+            german = [name.replace("rus", "deu") for name in files]
+            write_index(work / "next.zmi", ["Builds/Release/Bioshock.exe"] + german, bytes(range(32)), [german[0]])
+            self.run_probe(classes, sidecar, "swap")
             # One file absent from both the archive and the sidecar is reported.
             write_index(work / "mount-bioshock-game.zmi", ["Builds/Release/Bioshock.exe"] + names[1:])
             self.assertEqual(self.run_probe(classes, sidecar, "rus"), "rus [Content/Localizedrus.lbf]")

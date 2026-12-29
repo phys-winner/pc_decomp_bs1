@@ -752,12 +752,18 @@ class Unsupported(Exception):
 FUNCTION_START = re.compile(rb'^void (sub_[0-9A-F]{8})\(void\) \{\r?$', re.M)
 FUNCTION_END = re.compile(rb'\n\}\r?\n')
 COMMENT_ADDR = re.compile(rb'/\* 0x([0-9A-F]{8}): ')
+INLINE_COMMENT = re.compile(rb'/\*.*?\*/')
 LABEL_LINE = re.compile(rb'^L_([0-9A-F]{8}):')
 TOKEN = re.compile(rb'fp_push_i64\(|fp_push\(|fp_pop\(\)|fp_xch\(|_st\[(\d+)\]|g_st_i64\[(\d+)\]'
                    rb'|\b(?:g_st|_st|g_st_i64|_fp_top|g_fp_top|g_fp_sp|g_st_win|g_st_i64_win|fp_window_\w+|'
                    rb'void_fpu_remainder|void_fpu_state|fp_push_impl|fp_pop_impl)\b')
 CALL_START = re.compile(rb'RECOMP_(?:CALL|ICALL)\(')
 SKIP_BODY = (b'RECOMP_EH_ENTER', b'void_fpu_remainder', b'void_fpu_state')
+# Unknown helpers, in particular environment saves and FIST's physical
+# tag check, must keep the original window. The sign helper operates on
+# the explicit shadow pointer, which Rewriter.code redirects to a local.
+WINDOW_HELPER = re.compile(rb'\blift32_(?!(?:read|write|imul|divide|shadow_sign|clear_c1|status)\()')
+OCCUPY = re.compile(rb'\bfp_occupy\((\d+)\)')
 
 
 def slot(n):
@@ -795,6 +801,26 @@ class Rewriter:
         return n
 
     def code(self, text, depth, allow_stack=True):
+        if b'fp_occupy(' in text or b'lift32_status(' in text:
+            # The incoming arguments are locals too. Their X87_GPOP
+            # operations moved the window's TOP before the body ran.
+            live = depth - self.low
+            if not 0 <= live <= 8:
+                raise Unsupported('unrepresentable local TOP')
+            if b'fp_occupy(' in text:
+                # FST[P] st(i) only clears C1 for an already live target.
+                # Writing a hole or an unknown slot changes the tag word.
+                m = OCCUPY.search(text)
+                if not m or int(m[1]) >= live or b'fp_pop()' in text[:m.start()]:
+                    raise Unsupported('unproven live FST destination')
+                text = text[:m.start()] + b'lift32_clear_c1()' + text[m.end():]
+                if b'fp_occupy(' in text:
+                    raise Unsupported('multiple FST destinations')
+            if b'lift32_status(' in text:
+                if b'lift32_status()' not in text or b'fp_pop()' in text or b'fp_push' in text:
+                    raise Unsupported('ambiguous status read')
+                text = text.replace(b'lift32_status()', b'((lift32_status() & ~0x3800u) | '
+                                    b'(((lift32_top() - %du) & 7u) << 11))' % live)
         out, pos = [], 0
         while True:
             m = TOKEN.search(text, pos)
@@ -839,7 +865,7 @@ class Rewriter:
 
 def transform_function(name, body, info):
     """Rewrite one body; raise Unsupported to leave it on the window."""
-    if any(marker in body for marker in SKIP_BODY):
+    if any(marker in body for marker in SKIP_BODY) or WINDOW_HELPER.search(body):
         raise Unsupported('excluded body')
     if not TOKEN.search(body) and not info.get('calls'):
         return None
@@ -873,13 +899,22 @@ def transform_function(name, body, info):
             current, start_depth = address, depth
         else:
             address = None
-        cut = line.find(b'/*')
-        code, tail = (line, b'') if cut < 0 else (line[:cut], line[cut:])
+        # A shadow invalidation can have a comment *between* its store
+        # and the arithmetic. Only the instruction annotation ends the
+        # statement. Otherwise one half operates on stale global slots.
+        cut = cm.start() if cm else len(line)
+        code, tail = line[:cut], line[cut:]
+        if b'/*' in code:
+            code = INLINE_COMMENT.sub(b' ', code)
         call = CALL_START.search(code)
         if call and address in calls:
             cg, pg = calls[address]
             pre, depth = rw.code(code[:call.start()], depth)
             before = depth
+            # A callee may read TOP even if it takes no floating-point
+            # arguments. Keep callers with other live values on the window.
+            if before - rw.low > cg:
+                raise Unsupported('hidden x87 slots at call')
             end = matching(code, call.end())
             stmt_end = end + 1 if code[end:end + 1] == b';' else end
             spill = b''.join(b'X87_GPUSH(%s, %s); ' % (slot(rw.use(k)), islot(k))
@@ -909,6 +944,8 @@ def transform_function(name, body, info):
     declare = (b'    double ' + b', '.join(slot(n) + b' = 0' for n in names) + b';' +
                b' int64_t ' + b', '.join(islot(n) + b' = 0' for n in names) + b';')
     text = b'\n'.join(out)
+    if TOKEN.search(INLINE_COMMENT.sub(b' ', text)):
+        raise Unsupported('untranslated global x87 operation')
     marker = b'RECOMP_REGS_LOCALS'
     at = text.find(marker)
     if at < 0:

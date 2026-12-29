@@ -122,7 +122,8 @@ typedef struct void_regs {
     double st[8];
     int64_t st_i64[8];
     int fp_top, fpu_cmp;
-    uint16_t fpu_cw;
+    uint16_t fpu_cw, fpu_sw, fpu_tw;
+    unsigned fpu_top_bias;
     uint64_t fp_round_mask, fp_store_mask;   /* of fpu_cw (fp_cw_masks) */
     uint64_t mm[8];
     xmm_t xmm[8];

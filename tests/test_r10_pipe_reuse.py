@@ -21,7 +21,7 @@ class RetainedPipelineTest(unittest.TestCase):
 
     def test_retirement_publication_and_drain(self):
         source = (ROOT / "android/render10/r10_vulkan.c").read_text(encoding="utf-8")
-        table = source[source.index("#define RETAINED_MAX "):source.index("static VkBlendFactor vk_blend")]
+        table = source[source.index("typedef struct retained_pipeline {"):source.index("static VkBlendFactor vk_blend")]
         program_structs = source[source.index("typedef struct vk_pipeline {"):source.index("static void vk_shader_destroy(")]
         fixture = Path(__file__).with_suffix(".c").read_text(encoding="utf-8")
         run_harness(self, "retained_pipelines", fixture.replace("@PROGRAM@", program_structs).replace("@TABLE@", table))

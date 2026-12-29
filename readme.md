@@ -1,6 +1,6 @@
 # pc_decomp_bs1
 
-**Version `1.0-release`** · Experimental Android ARM64 port of BioShock™ Classic.
+**Version `1.1-release`** · Experimental Android ARM64 port of BioShock™ Classic.
 The port recompiles the original Windows x86 code ahead of time and runs it with
 an Android Win32 compatibility layer. Its native Direct3D 10 backend supports
 Vulkan and OpenGL ES, with touch controls and gamepad input.
@@ -38,7 +38,26 @@ Archives with `.rus_fsd` banks require an APK with FSD1 support. Keep each
 delta beside its matching English `.fsb` in `Content/Sounds_Windows`. Select
 Russian under **Voice language** to play using the compact banks.
 
-The APK requires your own copy of the original game data. The `1.0-release` build
+### Frame pacing and input
+
+* **Prepare shaders before play** gives priority work a startup budget of
+  about six seconds. A driver call in progress can take longer. The remaining
+  work runs in the background. Vulkan needs pipeline reuse and background
+  warmup enabled. OpenGL ES and Vulkan remember the programs or pipelines
+  used in each profile, so revisiting a level benefits from the previous run.
+* **Low graphics preset** starts the 3D scene at roughly half resolution on
+  each axis with FSR off. The HUD stays at display resolution. Disable the
+  preset and relaunch to return to the saved render scale and FSR settings.
+* The in-game port settings include swipe switching, a contextual use button,
+  a separate audio diary button and right-stick acceleration. See
+  [touch and gamepad controls (Russian)](docs/touch-controls.md).
+
+Shader preparation is on by default for both renderers. The low graphics
+preset is off. An explicit launcher selection takes precedence over these
+defaults. Change one option at a time and compare the same save after the
+first visit to the level.
+
+The APK requires your own copy of the original game data. The `1.1-release` build
 is intended for sideloading. Device, driver and full-campaign coverage is limited.
 
 ## Build in a prepared Windows workspace
@@ -63,6 +82,34 @@ field to the matching local Windows DLL. Keep the pinned SHA-256 values.
 If regenerating lifted C, keep the IDA function catalogs for `bioshock` and
 `d3dx9_33` under `config/` as `*.functions.json`. The APK build uses the prepared
 `generated/` sources.
+
+The pinned `config/bioshock.supplemental.json` supplies 482 additional
+callbacks for the Classic executable. Keep it alongside the local IDA
+catalog. The lifter emits it as a separate batch to keep numbering of
+the main translation units stable. The four runtime modules in the
+Android build have 44,265 dispatch entries in total. After changing
+the generated code, train a matching profile with `--pgo-generate`
+before building with `--pgo-use`.
+
+The [native function map](docs/native-ports.md) lists the Classic renderer,
+gameswf, CRT and audio routines, their BioShock 2 counterparts and how to
+compare both implementations on the same inputs.
+
+The default profile is `build/pgo/bioshock.profdata`. To add a combat
+interval, run an instrumented build in a separate test profile. After the
+level has loaded, create `pgo-dump-now` in that profile's data directory.
+Wait for the successful `[pgo] dump` log entry, play the encounter, and
+trigger a second dump in the same process. Copy both files to the host.
+Use the NDK's `llvm-profdata` on PATH or pass `--llvm-profdata` explicitly.
+
+```powershell
+python tools/merge_combat_pgo.py build/pgo/bioshock.profdata before.profraw after.profraw build/pgo/candidate.profdata
+```
+
+The tool subtracts cumulative counters to exclude the initial load and
+verifies the merged counts. Check the combat markers and build the candidate
+with `--pgo-use build/pgo/candidate.profdata` before promoting it to the
+default path. Use the same lifted sources and compiler for both runs.
 
 Initialize the pinned third-party source and runtime submodules before building.
 
@@ -89,7 +136,7 @@ On the first APK build, pass `--ios-ipa "C:/path/to/BioShock 1.3.5.ipa"` to
 extract the original iPhone and iPad control images. Later builds verify and
 reuse the extracted images in `build/ios-touch/`.
 
-Local release copies use `pub/bioshock-v-1.0-release-<sha256-prefix>.apk`, with the
+Local release copies use `pub/bioshock-v-1.1-release-<sha256-prefix>.apk`, with the
 first eight characters of the APK's SHA-256 and a companion `.apk.sha256` file.
 Release files and local build inputs stay outside Git.
 

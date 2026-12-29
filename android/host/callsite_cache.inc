@@ -4,40 +4,55 @@
 static recomp_icache_t **icache_sites;
 static size_t icache_count, icache_capacity;
 
-/* UT3's four-target extensions and 256-entry tables for polymorphic sites.
- * Pools allocate lazily; exhaustion keeps the original resolver. */
+/* Most indirect calls need one inline target and at most one four-way line.
+ * Highly polymorphic sites (including the script interpreter) use a shared
+ * 128 KiB table. Multiple sites calling the same VA reuse the same entry.
+ * Keep native BS1 function pointers, with no dependency on a wrapper ABI. */
 #define SITE_EXT 0x80000000u
-#define SITE_BIG 0x40000000u
+#define SITE_SHARED 0x40000000u
 #define SITE_INDEX 0x3FFFFFFFu
 #define SITE_EXT_SLOTS 4u
 #define SITE_EXT_MAX 65536u
-#define SITE_BIG_BITS 8u
-#define SITE_BIG_MAX 512u
-#define SITE_BIG_AFTER 512u
+#define SITE_TARGET_BITS 11u         /* 2,048 lines, 8,192 targets */
+#define SITE_SHARED_AFTER 64u        /* and more than one miss in 16 hits: a miss costs far more than a look into the table */
 typedef struct {
     uint32_t key[SITE_EXT_SLOTS];      /* ~VA as the inline key: 0 matches no target */
     uint32_t next, misses;
     uint64_t hits;
     recomp_func_t fn[SITE_EXT_SLOTS];
 } site_ext;
-typedef struct { uint32_t key, unused; recomp_func_t fn; } site_big_entry;
-typedef struct { site_big_entry e[1u << SITE_BIG_BITS]; } site_big;
 _Static_assert(sizeof(site_ext) == 64, "an extension is one cache line");
 static site_ext *site_exts;
-static site_big *site_bigs;
-static uint32_t site_ext_used, site_big_used;
-static int site_cache_mode = 1;
-static int site_big_unavailable;
+static _Alignas(64) site_ext site_targets[1u << SITE_TARGET_BITS];
+static uint32_t site_ext_used;
+static int site_cache_mode = -1;
+
+/* The entry of `key` in a line, or -1. No branch depends on the place: that changes from call to call. */
+static inline __attribute__((always_inline)) int site_find(const site_ext *x, uint32_t key)
+{
+    int i = x->key[1] == key ? 1 : 0;
+    i = x->key[2] == key ? 2 : i;
+    i = x->key[3] == key ? 3 : i;
+    return __builtin_expect(x->key[i] == key, 1) ? i : -1;
+}
+
+static void site_keep(site_ext *x, uint32_t va, recomp_func_t fn)
+{
+    const uint32_t slot = x->next;
+    x->next = (slot + 1) & (SITE_EXT_SLOTS - 1);
+    x->key[slot] = ~va;
+    x->fn[slot] = fn;
+}
+
+static inline site_ext *site_shared_line(uint32_t va) { return &site_targets[(va * 0x9E3779B1u) >> (32 - SITE_TARGET_BITS)]; }
 
 static void icache_flush(void)
 {
     for (size_t i = 0; i < icache_count; ++i) icache_sites[i]->key = 0;
+    if (!site_ext_used) return; /* startup dispatch overrides precede any extended or shared target */
     for (uint32_t i = 0; i < site_ext_used; ++i) memset(site_exts[i].key, 0, sizeof site_exts[i].key);
-    for (uint32_t i = 0; i < site_big_used; ++i)
-        for (uint32_t k = 0; k < (1u << SITE_BIG_BITS); ++k) site_bigs[i].e[k].key = 0;
+    for (uint32_t i = 0; i < (1u << SITE_TARGET_BITS); ++i) memset(site_targets[i].key, 0, sizeof site_targets[i].key);
 }
-
-static inline uint32_t site_big_slot(uint32_t va) { return (va * 0x9E3779B1u) >> (32 - SITE_BIG_BITS); }
 
 /* The first fill: the site joins the flush list. */
 static __attribute__((noinline)) recomp_func_t site_first(recomp_icache_t *site, uint32_t va)
@@ -62,16 +77,18 @@ static __attribute__((noinline)) recomp_func_t site_first(recomp_icache_t *site,
 static __attribute__((noinline)) recomp_func_t site_second(recomp_icache_t *site, uint32_t va)
 {
     recomp_func_t fn = void_resolve(va);
+    if (site_cache_mode < 0) {
+        const char *e = getenv("BIOSHOCK_SITE_CACHE");
+        site_cache_mode = !(e && *e == '0');
+    }
     if (site_cache_mode && site->key && !site_exts) {
-        site_exts = (site_ext *)calloc(SITE_EXT_MAX, sizeof *site_exts);
+        site_exts = (site_ext *)calloc(SITE_EXT_MAX + 1u, sizeof *site_exts);
         if (!site_exts) site_cache_mode = 0;
+        else site_exts = (site_ext *)(((uintptr_t)site_exts + sizeof *site_exts - 1u) & ~(uintptr_t)(sizeof *site_exts - 1u));
     }
     if (site_cache_mode && site->key && site_ext_used < SITE_EXT_MAX) {
         const uint32_t index = site_ext_used++;
-        site_ext *x = &site_exts[index];
-        x->key[0] = ~va;
-        x->fn[0] = fn;
-        x->next = 1;
+        site_keep(&site_exts[index], va, fn);
         site->fills = SITE_EXT | index;
         return fn;
     }
@@ -91,33 +108,16 @@ static __attribute__((noinline)) recomp_func_t site_ext_miss(recomp_icache_t *si
         return fn;
     }
     ++x->misses;
-    if (x->misses >= SITE_BIG_AFTER && x->misses > x->hits && !site_bigs && !site_big_unavailable) {
-        site_bigs = (site_big *)calloc(SITE_BIG_MAX, sizeof *site_bigs);
-        if (!site_bigs) site_big_unavailable = 1;
+    if (x->misses >= SITE_SHARED_AFTER && x->misses * 16ull > x->hits) {
+        site->fills = SITE_SHARED;
+        x = site_shared_line(va);
+        if (site_find(x, ~va) >= 0) return fn;
     }
-    if (site_bigs && x->misses >= SITE_BIG_AFTER && x->misses > x->hits && site_big_used < SITE_BIG_MAX) {
-        const uint32_t index = site_big_used++;
-        site_big *t = &site_bigs[index];
-        for (uint32_t i = 0; i < SITE_EXT_SLOTS; ++i) {
-            if (!x->key[i]) continue;
-            site_big_entry *e = &t->e[site_big_slot(~x->key[i])];
-            e->key = x->key[i];
-            e->fn = x->fn[i];
-        }
-        site_big_entry *e = &t->e[site_big_slot(va)];
-        e->key = ~va;
-        e->fn = fn;
-        site->fills = SITE_BIG | index;
-        return fn;
-    }
-    const uint32_t slot = x->next;
-    x->next = (slot + 1) & (SITE_EXT_SLOTS - 1);
-    x->key[slot] = ~va;
-    x->fn[slot] = fn;
+    site_keep(x, va, fn);
     return fn;
 }
 
-static __attribute__((noinline)) recomp_func_t site_big_miss(recomp_icache_t *site, uint32_t index, uint32_t va)
+static __attribute__((noinline)) recomp_func_t site_shared_miss(recomp_icache_t *site, site_ext *x, uint32_t va)
 {
     recomp_func_t fn = void_resolve(va);
     if (!site->key) {
@@ -125,9 +125,7 @@ static __attribute__((noinline)) recomp_func_t site_big_miss(recomp_icache_t *si
         site->key = ~va;
         return fn;
     }
-    site_big_entry *e = &site_bigs[index].e[site_big_slot(va)];
-    e->key = ~va;
-    e->fn = fn;
+    site_keep(x, va, fn);
     return fn;
 }
 
@@ -139,17 +137,16 @@ recomp_func_t void_resolve_site(recomp_icache_t *site, uint32_t va)
     const uint32_t fills = site->fills, key = ~va;
     if (fills & SITE_EXT) {
         site_ext *x = &site_exts[fills & SITE_INDEX];
-        for (uint32_t i = 0; i < SITE_EXT_SLOTS; ++i)
-            if (x->key[i] == key) { ++x->hits; return x->fn[i]; }
+        const int i = site_find(x, key);
+        if (__builtin_expect(i >= 0, 1)) { ++x->hits; return x->fn[i]; }
         return site_ext_miss(site, x, va);
     }
-    if (fills & SITE_BIG) {
-        const uint32_t index = fills & SITE_INDEX;
-        const site_big_entry *e = &site_bigs[index].e[site_big_slot(va)];
-        if (e->key == key) return e->fn;
-        return site_big_miss(site, index, va);
+    if (fills & SITE_SHARED) {
+        site_ext *x = site_shared_line(va);
+        const int i = site_find(x, key);
+        if (__builtin_expect(i >= 0, 1)) return x->fn[i];
+        return site_shared_miss(site, x, va);
     }
     if (!fills) return site_first(site, va);
     return site_second(site, va);
 }
-

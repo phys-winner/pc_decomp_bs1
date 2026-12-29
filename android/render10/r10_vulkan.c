@@ -16,6 +16,9 @@
 #define _GNU_SOURCE
 #define VK_NO_PROTOTYPES
 #include "r10.h"
+#include "r10_canon.h"
+#include "r10_journal.h"
+#include "replacements/crc32_ieee.h"
 #include "r10_panvk_options.h"
 #include "r10_shaderlib.h"
 #include <vulkan/vulkan.h>
@@ -84,7 +87,16 @@ static VkPhysicalDeviceProperties gpu_props;
 static VkPhysicalDeviceFeatures gpu_features;
 static VkPhysicalDeviceMemoryProperties mem_props;
 static VkPipelineCache pipeline_cache;
-static int pipe_audit, pipe_feedback, pipe_reuse;
+static int pipe_audit, pipe_feedback, pipe_reuse, pipe_canon;
+/* Stop optional work on allocation pressure. The draw path still creates
+ * missing pipelines synchronously and never waits on the worker queue. */
+static int warm_memory_low;
+static void note_pipeline_result(VkResult r)
+{
+    if ((r == VK_ERROR_OUT_OF_HOST_MEMORY || r == VK_ERROR_OUT_OF_DEVICE_MEMORY) &&
+        !__atomic_exchange_n(&warm_memory_low, 1, __ATOMIC_ACQ_REL))
+        R10_LOG("Vulkan: stopping pipeline preload after allocation failure (%d)", (int)r);
+}
 static FILE *audit_file, *recipe_file;
 static char pipeline_cache_path[1200];
 static int bc_ok, d24s8_ok;
@@ -584,7 +596,7 @@ typedef struct pass_entry { pass_key key; VkRenderPass pass; struct pass_entry *
 static pass_entry *passes;
 
 /* `list`: the render thread's passes, or a background warm worker's own (warm_worker). */
-static VkRenderPass render_pass_in(pass_entry **list, const pass_key *k)
+static VkRenderPass render_pass_in(pass_entry **list, const pass_key *k, int optional)
 {
     for (pass_entry *e = *list; e; e = e->next) if (!memcmp(&e->key, k, sizeof *k)) return e->pass;
     VkAttachmentDescription att[9];
@@ -617,16 +629,25 @@ static VkRenderPass render_pass_in(pass_entry **list, const pass_key *k)
           VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0 } };
     VkRenderPassCreateInfo ci = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, NULL, 0, n, att, 1, &sub, 2, deps };
     pass_entry *e = (pass_entry *)calloc(1, sizeof *e);
-    if (!e) vk_failed(VK_ERROR_OUT_OF_HOST_MEMORY, "allocating Vulkan render pass metadata");
+    if (!e) {
+        if (!optional) vk_failed(VK_ERROR_OUT_OF_HOST_MEMORY, "allocating Vulkan render pass metadata");
+        note_pipeline_result(VK_ERROR_OUT_OF_HOST_MEMORY);
+        return VK_NULL_HANDLE;
+    }
     e->key = *k;
     VkResult r = vkCreateRenderPass(device, &ci, NULL, &e->pass);
-    if (r != VK_SUCCESS) vk_failed(r, "vkCreateRenderPass");
+    if (r != VK_SUCCESS) {
+        if (!optional) vk_failed(r, "vkCreateRenderPass");
+        free(e);
+        note_pipeline_result(r);
+        return VK_NULL_HANDLE;
+    }
     e->next = *list;
     *list = e;
     return e->pass;
 }
 
-static VkRenderPass render_pass(const pass_key *k) { return render_pass_in(&passes, k); }
+static VkRenderPass render_pass(const pass_key *k) { return render_pass_in(&passes, k, 0); }
 
 typedef struct fb_entry { VkImageView views[9]; uint32_t count, width, height; VkRenderPass pass; VkFramebuffer fb; struct fb_entry *next; } fb_entry;
 #define FB_BUCKETS 256
@@ -1533,7 +1554,8 @@ static VkShaderModule module_from(const uint32_t *code, size_t bytes)
 {
     VkShaderModuleCreateInfo ci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, bytes, code };
     VkShaderModule m = VK_NULL_HANDLE;
-    vkCreateShaderModule(device, &ci, NULL, &m);
+    VkResult result = vkCreateShaderModule(device, &ci, NULL, &m);
+    if (result != VK_SUCCESS) { note_pipeline_result(result); return VK_NULL_HANDLE; }
     return m;
 }
 
@@ -1583,6 +1605,12 @@ static int create_present_pipeline(void)
     return r == VK_SUCCESS;
 }
 
+/* Shared disk/export range; the upper bound is exclusive. */
+static int pipeline_cache_size_valid(size_t size)
+{
+    return size >= 32 && size < (size_t)64 * 1024 * 1024;
+}
+
 static void load_pipeline_cache(void)
 {
     const char *dir = void_data_dir();
@@ -1597,15 +1625,17 @@ static void load_pipeline_cache(void)
     size_t size = 0;
     FILE *f = pipeline_cache_path[0] ? fopen(pipeline_cache_path, "rb") : NULL;
     if (f) {
-        fseek(f, 0, SEEK_END);
-        long n = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        if (n >= 32 && n < (64l << 20)) {
+        long n = -1;
+        if (fseek(f, 0, SEEK_END) == 0) n = ftell(f);
+        if (fseek(f, 0, SEEK_SET) != 0) n = -1;
+        if (n >= 0 && pipeline_cache_size_valid((size_t)n)) {
             data = malloc((size_t)n);
             if (data && fread(data, 1, (size_t)n, f) == (size_t)n) size = (size_t)n;
             else { free(data); data = NULL; }
-        } else if (n > 0) {
-            R10_LOG("Vulkan: pipeline cache rejected (truncated, %ld bytes, vendor %08X, device %08X)",
+        } else if (n < 0) {
+            R10_LOG("Vulkan: pipeline cache load failed (seek/tell)");
+        } else {
+            R10_LOG("Vulkan: pipeline cache size out of range (%ld bytes, vendor %08X, device %08X)",
                     n, gpu_props.vendorID, gpu_props.deviceID);
         }
         fclose(f);
@@ -1621,11 +1651,15 @@ static void load_pipeline_cache(void)
         size = 0;
     }
     VkPipelineCacheCreateInfo ci = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, NULL, 0, size, data };
-    if (vkCreatePipelineCache(device, &ci, NULL, &pipeline_cache) != VK_SUCCESS) {
+    VkResult result = vkCreatePipelineCache(device, &ci, NULL, &pipeline_cache);
+    if (result != VK_SUCCESS && size) {
+        R10_LOG("Vulkan: pipeline cache create failed (%d); trying empty cache", (int)result);
         ci.initialDataSize = 0; ci.pInitialData = NULL;
-        vkCreatePipelineCache(device, &ci, NULL, &pipeline_cache);
+        result = vkCreatePipelineCache(device, &ci, NULL, &pipeline_cache);
     }
-    R10_LOG("Vulkan: pipeline cache %s (%zu bytes)", pipeline_cache_path, size);
+    if (result != VK_SUCCESS) pipeline_cache = VK_NULL_HANDLE;
+    R10_LOG("Vulkan: pipeline cache %s (%zu initial bytes supplied to successful call, result %d)", pipeline_cache_path,
+            result == VK_SUCCESS ? ci.initialDataSize : (size_t)0, (int)result);
     free(data);
 }
 
@@ -1641,7 +1675,7 @@ static void *save_worker(void *arg)
     uint64_t start = r10_now_ns();
     save_pipeline_cache();
     static unsigned logged;
-    if (logged++ < 8) R10_LOG("Vulkan: pipeline cache saved in the background in %.1f ms", (r10_now_ns() - start) / 1e6);
+    if (logged++ < 8) R10_LOG("Vulkan: pipeline cache background save attempt finished in %.1f ms", (r10_now_ns() - start) / 1e6);
     __atomic_store_n(&save_running, 0, __ATOMIC_RELEASE);
     return NULL;
 }
@@ -1653,7 +1687,7 @@ static void save_pipeline_cache_async(void)
 {
     if (!pipeline_cache || !pipeline_cache_path[0] || !__atomic_load_n(&pipelines_since_save, __ATOMIC_RELAXED)) return;
     if (__atomic_exchange_n(&save_running, 1, __ATOMIC_ACQ_REL)) return;
-    __atomic_store_n(&pipelines_since_save, 0, __ATOMIC_RELAXED);
+    __atomic_exchange_n(&pipelines_since_save, 0, __ATOMIC_RELAXED);
     pthread_t t;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
@@ -1662,32 +1696,55 @@ static void save_pipeline_cache_async(void)
     int error = pthread_create(&t, &attr, save_worker, NULL);
     void_native_worker_affinity_end();
     pthread_attr_destroy(&attr);
-    if (error) { __atomic_store_n(&save_running, 0, __ATOMIC_RELEASE); save_pipeline_cache(); }
+    if (error) { save_pipeline_cache(); __atomic_store_n(&save_running, 0, __ATOMIC_RELEASE); }
 }
 
 /* Shutdown: a background save finishes first (the device and the cache outlive it). */
-static int save_pipeline_cache_wait(void)
+static void save_pipeline_cache_wait(void)
 {
-    for (int i = 0; i < 2000 && __atomic_load_n(&save_running, __ATOMIC_ACQUIRE); ++i) usleep(1000);
-    return !__atomic_load_n(&save_running, __ATOMIC_ACQUIRE);
+    /* The detached saver uses the global device/cache. Never reset either while it runs. */
+    while (__atomic_load_n(&save_running, __ATOMIC_ACQUIRE)) usleep(1000);
 }
 
 static void save_pipeline_cache(void)
 {
     if (!pipeline_cache || !pipeline_cache_path[0]) return;
-    size_t size = 0;
-    if (vkGetPipelineCacheData(device, pipeline_cache, &size, NULL) != VK_SUCCESS || !size) return;
-    void *data = malloc(size);
-    if (!data) return;
-    if (vkGetPipelineCacheData(device, pipeline_cache, &size, data) == VK_SUCCESS) {
-        char tmp[1220];
-        snprintf(tmp, sizeof tmp, "%s.tmp", pipeline_cache_path);
-        FILE *f = fopen(tmp, "wb");
-        if (f) {
-            int written = fwrite(data, 1, size, f) == size;
-            int closed = fclose(f) == 0;
-            if (!written || !closed || rename(tmp, pipeline_cache_path)) unlink(tmp);
+    size_t required = 0;
+    VkResult result = vkGetPipelineCacheData(device, pipeline_cache, &required, NULL);
+    if (result != VK_SUCCESS || !pipeline_cache_size_valid(required)) {
+        R10_LOG("Vulkan: pipeline cache save skipped (query %d, %zu bytes)", (int)result, required);
+        return;
+    }
+    const size_t capacity = required;
+    void *data = malloc(capacity);
+    if (!data) {
+        R10_LOG("Vulkan: pipeline cache save skipped (allocation, %zu bytes)", capacity);
+        return;
+    }
+    size_t written = capacity;
+    result = vkGetPipelineCacheData(device, pipeline_cache, &written, data);
+    if (result != VK_SUCCESS || written > capacity || !pipeline_cache_size_valid(written) ||
+        !r10_pipeline_cache_header_matches(data, written, gpu_props.vendorID, gpu_props.deviceID,
+                                           gpu_props.pipelineCacheUUID)) {
+        R10_LOG("Vulkan: pipeline cache save skipped (export %d, %zu bytes, capacity %zu)",
+                (int)result, written, capacity);
+        free(data);
+        return;
+    }
+    char tmp[1220];
+    snprintf(tmp, sizeof tmp, "%s.tmp", pipeline_cache_path);
+    FILE *f = fopen(tmp, "wb");
+    if (f) {
+        int complete = fwrite(data, 1, written, f) == written;
+        int closed = fclose(f) == 0;
+        if (complete && closed && rename(tmp, pipeline_cache_path) == 0) {
+            R10_LOG("Vulkan: pipeline cache saved (%zu bytes)", written);
+        } else {
+            unlink(tmp);
+            R10_LOG("Vulkan: pipeline cache save failed (write/close/rename)");
         }
+    } else {
+        R10_LOG("Vulkan: pipeline cache save failed (open)");
     }
     free(data);
 }
@@ -1804,6 +1861,7 @@ static int vk_init_inner(r10_device *d)
     if (debug_flags()) R10_LOG("Vulkan: debug flags %d", debug_flags());
     const char *audit_env = getenv("BIOSHOCK_R10_PIPE_AUDIT");
     const char *reuse_env = getenv("BIOSHOCK_R10_PIPE_REUSE");
+    pipe_canon = r10_env_int("BIOSHOCK_R10_PIPE_CANON", 1, 0, 1);
     pipe_reuse = !reuse_env || strcmp(reuse_env, "0");
     native_r32f = r10_env_int("BIOSHOCK_R10_NATIVE_R32F", 1, 0, 1) && !(debug_flags() & 67108864);
     pipe_warmup = r10_env_int("BIOSHOCK_R10_PIPE_WARMUP", 1, 0, 1) &&
@@ -1922,13 +1980,21 @@ static int vk_init_inner(r10_device *d)
 
 static void warm_stop(void);
 static void pipe_shutdown(void);
+static void learned_close(void);
 static void vk_shutdown(r10_device *d)
 {
     r10_pack_mask_totals();
     (void)d;
     warm_stop();
+    learned_close();
     pipe_shutdown();
-    if (save_pipeline_cache_wait()) save_pipeline_cache();
+    save_pipeline_cache_wait();
+    save_pipeline_cache();
+    if (pipeline_cache) vkDestroyPipelineCache(device, pipeline_cache, NULL);
+    pipeline_cache = VK_NULL_HANDLE;
+    pipeline_cache_path[0] = 0;
+    __atomic_store_n(&pipelines_since_save, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&warm_memory_low, 0, __ATOMIC_RELEASE);
 }
 
 /* ------------------------------------------------------------------ resources */
@@ -1987,16 +2053,12 @@ static VkFormat color_target_format(VkFormat f)
 /* Whether a stored render target format supports blending (a kept R32F does not on Mali). */
 static int format_blends(VkFormat f)
 {
-    static VkFormat checked[16];
-    static int result[16];
-    static unsigned count;
+    /* Called concurrently by foreground and warm workers. The former static cache
+     * raced on the count and both arrays without a publication barrier. */
     if (f == VK_FORMAT_UNDEFINED) return 1;
-    for (unsigned i = 0; i < count; ++i) if (checked[i] == f) return result[i];
     VkFormatProperties fp;
     vkGetPhysicalDeviceFormatProperties(gpu, f, &fp);
-    int blends = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) != 0;
-    if (count < 16) { checked[count] = f; result[count] = blends; ++count; }
-    return blends;
+    return (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) != 0;
 }
 
 static VkFormat unorm_of(VkFormat f)
@@ -2841,9 +2903,15 @@ static void program_layout(vk_program *p)
             vk_binding t = p->bindings[j]; p->bindings[j] = p->bindings[j - 1]; p->bindings[j - 1] = t;
         }
     VkDescriptorSetLayoutCreateInfo sl = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, n, lb };
-    vkCreateDescriptorSetLayout(device, &sl, NULL, &p->set_layout);
+    VkResult result = vkCreateDescriptorSetLayout(device, &sl, NULL, &p->set_layout);
+    if (result != VK_SUCCESS) {
+        note_pipeline_result(result);
+        p->set_layout = VK_NULL_HANDLE;
+        return;
+    }
     VkPipelineLayoutCreateInfo pl = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &p->set_layout, 0, NULL };
-    vkCreatePipelineLayout(device, &pl, NULL, &p->layout);
+    result = vkCreatePipelineLayout(device, &pl, NULL, &p->layout);
+    if (result != VK_SUCCESS) { note_pipeline_result(result); p->layout = VK_NULL_HANDLE; }
 }
 
 static vk_program *program_for(r10_shader *vs, r10_shader *ps)
@@ -2854,6 +2922,11 @@ static vk_program *program_for(r10_shader *vs, r10_shader *ps)
     if (!p) vk_failed(VK_ERROR_OUT_OF_HOST_MEMORY, "allocating Vulkan program metadata");
     p->vs = vs; p->ps = ps;
     program_layout(p);
+    if (!p->layout) {
+        if (p->set_layout) vkDestroyDescriptorSetLayout(device, p->set_layout, NULL);
+        free(p);
+        return NULL;
+    }
     p->next = programs[bucket];
     programs[bucket] = p;
     return p;
@@ -2884,6 +2957,91 @@ typedef struct warm_pipeline {
     r10_element elements[32];
 } warm_pipeline;
 
+/* Keep a bounded, per-profile list of pipelines first met during play. The renderer
+ * reads it before launching any workers. Android pause may request a flush. */
+#define LEARNED_MAX 2048u
+typedef struct learned_header {
+    char magic[8];
+    uint32_t version, stride;
+    uint64_t library;
+} learned_header;
+typedef struct learned_record {
+    warm_pipeline recipe;
+    uint32_t checksum, reserved;
+} learned_record;
+static FILE *learned_file;
+static uint32_t learned_records;
+static pthread_mutex_t learned_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void r10_vk_journal_pause(void)
+{
+    pthread_mutex_lock(&learned_lock);
+    if (learned_file) fflush(learned_file);
+    pthread_mutex_unlock(&learned_lock);
+}
+
+static void learned_close(void)
+{
+    pthread_mutex_lock(&learned_lock);
+    if (learned_file) fclose(learned_file);
+    learned_file = NULL;
+    learned_records = 0;
+    pthread_mutex_unlock(&learned_lock);
+}
+
+static FILE *learned_open(uint32_t *count)
+{
+    *count = 0;
+    uint64_t key = r10_shaderlib_key();
+    if (!key || !void_data_dir()) return NULL;
+    char path[1200];
+    int n = snprintf(path, sizeof path, "%s/r10-learned.bin", void_data_dir());
+    if (n < 0 || (size_t)n >= sizeof path) return NULL;
+    learned_header expected = {"BS1VKLR", 1, sizeof(learned_record), key};
+    FILE *f = r10_journal_open(path, &expected, sizeof expected, sizeof(learned_record), LEARNED_MAX, count);
+    if (!f || fseek(f, sizeof expected, SEEK_SET)) {
+        if (f) fclose(f);
+        *count = 0;
+        return NULL;
+    }
+    return f;
+}
+
+/* Read one record at a time. A short or corrupt tail is discarded without keeping
+ * another copy of the complete warm-up list in memory. */
+static int learned_read(FILE **source, uint32_t index, warm_pipeline *recipe)
+{
+    FILE *f = *source;
+    learned_record record;
+    if (fread(&record, sizeof record, 1, f) == 1 && !record.reserved &&
+        record.checksum == port_crc32_ieee(0, &record.recipe, sizeof record.recipe)) {
+        *recipe = record.recipe;
+        return 1;
+    }
+    long end = (long)(sizeof(learned_header) + (size_t)index * sizeof record);
+    if (ferror(f) || fseek(f, end, SEEK_SET) || ftruncate(fileno(f), end)) {
+        fclose(f);
+        *source = NULL;
+    }
+    R10_LOG("Vulkan: learned journal ended at record %u", index);
+    return 0;
+}
+
+static int learned_append(const warm_pipeline *recipe)
+{
+    if (!learned_file || learned_records >= LEARNED_MAX) return 0;
+    learned_record record;
+    memcpy(&record.recipe, recipe, sizeof *recipe);
+    record.checksum = port_crc32_ieee(0, &record.recipe, sizeof record.recipe);
+    record.reserved = 0;
+    pthread_mutex_lock(&learned_lock);
+    int ok = fwrite(&record, sizeof record, 1, learned_file) == 1;
+    if (ok) ++learned_records;
+    else { fclose(learned_file); learned_file = NULL; }
+    pthread_mutex_unlock(&learned_lock);
+    return ok;
+}
+
 static warm_pipeline live_recipe(r10_device *d, const vk_program *program, const pipe_key *key)
 {
     warm_pipeline recipe = {0};
@@ -2897,6 +3055,49 @@ static warm_pipeline live_recipe(r10_device *d, const vk_program *program, const
         memcpy(recipe.elements, d->st.layout->el, recipe.element_count * sizeof recipe.elements[0]);
     }
     return recipe;
+}
+
+/* The one recipe for all states that draw the same. Its formats are this device's; traces and the seed keep the game's state. */
+static void canon_recipe(warm_pipeline *r, const r10_lib_shader *vs)
+{
+    if (!pipe_canon) return;
+    uint32_t no_alpha = 0;
+    for (uint32_t i = 0; i < r->state.pass.color_count && i < 8; ++i)
+        switch (r->state.pass.color[i]) {
+        case VK_FORMAT_B10G11R11_UFLOAT_PACK32: case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8G8_UNORM: case VK_FORMAT_R16_SFLOAT:
+        case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_R32G32_SFLOAT: no_alpha |= 1u << i; break;
+        default: break;
+        }
+    /* Without independentBlend, compile_pipeline applies slot zero to all targets.
+     * Its alpha write can still matter to a second attachment. */
+    if (gpu_features.independentBlend || r->state.pass.color_count <= 1)
+        r10_canon_blend(&r->state.blend, r->state.pass.color_count, no_alpha);
+    r10_canon_depth(&r->state.depth, r->stencil != 0);
+    r10_canon_raster(&r->state.raster);
+    if (vs) r10_canon_inputs(r->elements, &r->element_count, r->state.strides, vs->input_mask);
+}
+
+/* Serialize requested image formats, but only if the target's mapping reproduces
+ * the exact live pipeline key. BC/converted and unusual resources are skipped. */
+static int logical_recipe(warm_pipeline *recipe)
+{
+    pass_key *pass = &recipe->state.pass;
+    for (uint32_t i = 0; i < pass->color_count; ++i) {
+        if (!cur.rtv[i]) continue;
+        const r10_format *fmt = cur.rtv[i]->res->fmt;
+        if (!fmt || fmt->kind != R10_FMT_COLOR || !fmt->vk ||
+            (uint32_t)color_target_format((VkFormat)fmt->vk) != pass->color[i]) return 0;
+        pass->color[i] = fmt->vk;
+    }
+    if (cur.dsv) {
+        const r10_format *fmt = cur.dsv->res->fmt;
+        if (!fmt || fmt->kind != R10_FMT_DEPTH || !fmt->vk) return 0;
+        VkFormat physical = (VkFormat)fmt->vk;
+        if (physical == VK_FORMAT_D24_UNORM_S8_UINT && !d24s8_ok) physical = VK_FORMAT_D32_SFLOAT_S8_UINT;
+        if ((uint32_t)physical != pass->depth) return 0;
+        pass->depth = fmt->vk;
+    }
+    return 1;
 }
 
 static void trace_warm_pipeline(uint64_t frame, const warm_pipeline *recipe)
@@ -2968,10 +3169,10 @@ static void audit_seed(const warm_pipeline *recipe, int ready)
 
 static void audit_retire(audit_key *a) { ++a->retired; }
 
-/* A device owns just the measured burst recipes. Slots and bucket chains are immutable once
- * workers start. A library record selects both SPIR-V and descriptor layout; clip/debug variants
+/* The render thread owns the recipe table and can append new slots. Workers only
+ * consult preassigned startup slots by index. A library record selects both SPIR-V and descriptor layout; clip/debug variants
  * and descriptor limits are fixed for this device. Always compare the entire prepared recipe. */
-#define RETAINED_MAX 256
+_Static_assert(2u * R10_WARM_MAX + LEARNED_MAX <= UINT16_MAX, "all warm recipes fit 16-bit bucket chains");
 typedef struct retained_pipeline {
     warm_pipeline recipe;
     const r10_lib_shader *vs, *ps;
@@ -2981,11 +3182,12 @@ typedef struct retained_pipeline {
     uint16_t next;
 } retained_pipeline;
 static retained_pipeline *retained;
-static uint16_t retained_heads[256], retained_count;
+static uint16_t retained_heads[4096], retained_count;
+static uint32_t retained_capacity;
 
 static unsigned retained_bucket(const warm_pipeline *r)
 {
-    return (unsigned)((r->vs >> 32) ^ r->ps ^ r->state.topology) & 255;
+    return (unsigned)((r->vs >> 32) ^ r->ps ^ r->state.topology) & 4095;
 }
 
 static retained_pipeline *retained_find(const warm_pipeline *r, const r10_lib_shader *vs, const r10_lib_shader *ps)
@@ -2997,9 +3199,9 @@ static retained_pipeline *retained_find(const warm_pipeline *r, const r10_lib_sh
     return NULL;
 }
 
-/* Called only while preparing the seed on the startup thread. */
-static void retained_add(const warm_pipeline *r, const r10_lib_shader *vs, const r10_lib_shader *ps)
+static retained_pipeline *retained_add(const warm_pipeline *r, const r10_lib_shader *vs, const r10_lib_shader *ps)
 {
+    if (!retained || retained_count >= retained_capacity) return NULL;
     unsigned bucket = retained_bucket(r);
     retained_pipeline *slot = &retained[retained_count];
     slot->recipe = *r;
@@ -3007,6 +3209,7 @@ static void retained_add(const warm_pipeline *r, const r10_lib_shader *vs, const
     slot->ps = ps;
     slot->next = retained_heads[bucket];
     retained_heads[bucket] = ++retained_count;
+    return slot;
 }
 
 /* The first publisher wins. Neither contender has recorded a command with its new handle yet.
@@ -3055,7 +3258,7 @@ static void pipe_shutdown(void)
         }
         free(retained);
         retained = NULL;
-        retained_count = 0;
+        retained_count = retained_capacity = 0;
         memset(retained_heads, 0, sizeof retained_heads);
     }
     if (audit_file) { fclose(audit_file); audit_file = NULL; }
@@ -3190,7 +3393,7 @@ static VkPipeline compile_pipeline(vk_program *p, const pipe_key *key, const r10
         if (!gpu_features.independentBlend && i) att[i] = att[0];
         if (att[i].blendEnable && i < k.pass.color_count && !format_blends((VkFormat)k.pass.color[i])) {
             static unsigned dropped;
-            if (dropped++ < 4) R10_LOG("Vulkan: blending dropped for attachment %u of format %u", i, (unsigned)k.pass.color[i]);
+            if (__atomic_fetch_add(&dropped, 1, __ATOMIC_RELAXED) < 4) R10_LOG("Vulkan: blending dropped for attachment %u of format %u", i, (unsigned)k.pass.color[i]);
             att[i].blendEnable = VK_FALSE;
         }
     }
@@ -3220,8 +3423,9 @@ static VkPipeline compile_pipeline(vk_program *p, const pipe_key *key, const r10
     }
     __atomic_add_fetch(&pipelines_since_save, 1, __ATOMIC_RELAXED);
     if (r != VK_SUCCESS && r != VK_INCOMPLETE) {
+        note_pipeline_result(r);
         static unsigned logged;
-        if (logged++ < 16) R10_LOG("Vulkan: pipeline of %016llx + %016llx failed: %d", (unsigned long long)p->vs->hash,
+        if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 16) R10_LOG("Vulkan: pipeline of %016llx + %016llx failed: %d", (unsigned long long)p->vs->hash,
                                    (unsigned long long)(p->ps ? p->ps->hash : 0), r);
         pipeline = VK_NULL_HANDLE;
     }
@@ -3255,7 +3459,10 @@ static VkPipeline pipeline_for(r10_device *d, vk_program *p)
         if (e->hash == hash && !memcmp(e->key, &k, sizeof k)) { p->last = e; return e->pipeline; }
     int record = pipe_audit || (debug_flags() & R10_DEBUG_RECORD_WARMUP);
     warm_pipeline recipe;
-    if (record || retained_count) recipe = live_recipe(d, p, &k);
+    if (record || retained) {
+        recipe = live_recipe(d, p, &k);
+        canon_recipe(&recipe, p->vs->lib);
+    }
     retained_pipeline *slot = retained_count ? retained_find(&recipe, p->vs->lib, p->ps ? p->ps->lib : NULL) : NULL;
     VkPipeline pipeline = slot ? __atomic_load_n(&slot->pipeline, __ATOMIC_ACQUIRE) : VK_NULL_HANDLE;
     audit_key *audit = NULL;
@@ -3271,7 +3478,12 @@ static VkPipeline pipeline_for(r10_device *d, vk_program *p)
         }
         pipe_timing timing = {.hit = -1};
         pipeline = compile_pipeline(p, &k, st->layout, cur.pass, cur.dsv && cur.dsv->fmt->stencil, 0, pipe_audit ? &timing : NULL);
-        if (pipeline && record) trace_warm_pipeline(d->frame, &recipe);
+        if (pipeline && (record || (!slot && learned_file && learned_records < LEARNED_MAX))) {
+            warm_pipeline requested = live_recipe(d, p, &k);
+            if (record) trace_warm_pipeline(d->frame, &requested);
+            if (!slot && retained && logical_recipe(&requested) && learned_append(&requested))
+                slot = retained_add(&recipe, p->vs->lib, p->ps ? p->ps->lib : NULL);
+        }
         if (audit) {
             if (audit_file) fprintf(audit_file, "[pipe-audit] frame=%llu vs=%016llx ps=%016llx objects=%llu/%llu/%llu seed=%s seed_diff=%x seen=%d retired=%d app_cache_hit=%s us=%llu driver_ns=%lld success=%d\n",
                 (unsigned long long)d->frame, (unsigned long long)recipe.vs, (unsigned long long)recipe.ps,
@@ -3307,29 +3519,59 @@ static int warm_recipe_prepare(warm_pipeline *recipe)
     const r10_lib_shader *ps_lib = r10_shaderlib_by_hash(recipe->ps, 0);
     pass_key *pass = &recipe->state.pass;
     const VkPhysicalDeviceLimits *limits = &gpu_props.limits;
-    if (!vs_lib || (recipe->ps && !ps_lib) || recipe->element_count > 32 ||
+    if (!vs_lib || (recipe->ps && !ps_lib) || recipe->state.layout_id || recipe->stencil > 1 || recipe->element_count > 32 ||
         recipe->element_count > limits->maxVertexInputAttributes ||
-        pass->color_count > 8 || pass->color_count > limits->maxColorAttachments) return 0;
+        pass->color_count > 8 || pass->color_count > limits->maxColorAttachments ||
+        pass->depth_load > VK_ATTACHMENT_LOAD_OP_DONT_CARE || pass->stencil_load > VK_ATTACHMENT_LOAD_OP_DONT_CARE) return 0;
+    uint32_t locations = 0;
     for (uint32_t i = 0; i < recipe->element_count; ++i) {
         const r10_element *e = &recipe->elements[i];
+        const r10_format *fmt = r10_format_get(e->format);
         if (e->slot >= R10_VB_SLOTS || e->slot >= limits->maxVertexInputBindings ||
-            e->location >= limits->maxVertexInputAttributes ||
+            e->location >= 32 || e->location >= limits->maxVertexInputAttributes || (locations & (1u << e->location)) ||
             e->offset > limits->maxVertexInputAttributeOffset ||
-            recipe->state.strides[e->slot] > limits->maxVertexInputBindingStride ||
-            !r10_format_get(e->format)) return 0;
+            recipe->state.strides[e->slot] > limits->maxVertexInputBindingStride || !fmt ||
+            !fmt->vk || fmt->vk > VK_FORMAT_ASTC_12x12_SRGB_BLOCK) return 0;
+        VkFormatProperties fp;
+        vkGetPhysicalDeviceFormatProperties(gpu, (VkFormat)fmt->vk, &fp);
+        if (!(fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)) return 0;
+        locations |= 1u << e->location;
     }
-    for (uint32_t i = 0; i < pass->color_count; ++i)
-        if (pass->color[i]) pass->color[i] = color_target_format((VkFormat)pass->color[i]);
+    for (uint32_t i = 0; i < pass->color_count; ++i) {
+        if (pass->color_load[i] > VK_ATTACHMENT_LOAD_OP_DONT_CARE || pass->color[i] > VK_FORMAT_ASTC_12x12_SRGB_BLOCK) return 0;
+        if (!pass->color[i]) continue;
+        int known = 0;
+        for (uint32_t j = 0; j < 256; ++j) {
+            const r10_format *fmt = r10_format_get(j);
+            if (fmt && fmt->kind == R10_FMT_COLOR && fmt->vk == pass->color[i]) { known = 1; break; }
+        }
+        if (!known) return 0;
+        pass->color[i] = color_target_format((VkFormat)pass->color[i]);
+        VkFormatProperties fp;
+        vkGetPhysicalDeviceFormatProperties(gpu, (VkFormat)pass->color[i], &fp);
+        if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) return 0;
+    }
     if (pass->depth == VK_FORMAT_D24_UNORM_S8_UINT && !d24s8_ok) pass->depth = VK_FORMAT_D32_SFLOAT_S8_UINT;
+    if (pass->depth) {
+        switch (pass->depth) {
+        case VK_FORMAT_D16_UNORM: case VK_FORMAT_X8_D24_UNORM_PACK32: case VK_FORMAT_D32_SFLOAT:
+        case VK_FORMAT_S8_UINT: case VK_FORMAT_D16_UNORM_S8_UINT: case VK_FORMAT_D24_UNORM_S8_UINT:
+        case VK_FORMAT_D32_SFLOAT_S8_UINT: break;
+        default: return 0;
+        }
+        VkFormatProperties fp;
+        vkGetPhysicalDeviceFormatProperties(gpu, (VkFormat)pass->depth, &fp);
+        if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) return 0;
+    }
+    canon_recipe(recipe, vs_lib);
     return 1;
 }
 
-/* Makes a prepared pipeline on the calling thread, publishing selected handles before releasing the temporary resources. */
-static int warm_recipe_make(const warm_pipeline *recipe, pass_entry **own, int background)
+/* Publish warmed handles before releasing their temporary modules. */
+static int warm_recipe_make(const warm_pipeline *recipe, retained_pipeline *slot, pass_entry **own, int background)
 {
     const r10_lib_shader *vs_lib = r10_shaderlib_by_hash(recipe->vs, 1);
     const r10_lib_shader *ps_lib = r10_shaderlib_by_hash(recipe->ps, 0);
-    retained_pipeline *slot = retained_count ? retained_find(recipe, vs_lib, ps_lib) : NULL;
     if (slot && __atomic_load_n(&slot->pipeline, __ATOMIC_ACQUIRE)) {
         if (pipe_audit) audit_seed(recipe, 1);
         return 1;
@@ -3346,7 +3588,7 @@ static int warm_recipe_make(const warm_pipeline *recipe, pass_entry **own, int b
     vk_program p = {.vs = &vs, .ps = ps_lib ? &ps : NULL};
     program_layout(&p);
     VkPipeline pipeline = compile_pipeline(&p, &recipe->state, layout.count ? &layout : NULL,
-                                           render_pass_in(own, &recipe->state.pass), recipe->stencil, background, NULL);
+                                           render_pass_in(own, &recipe->state.pass, 1), recipe->stencil, background, NULL);
     if (pipeline && pipe_audit) audit_seed(recipe, 1);
     if (slot && pipeline) retained_publish(slot, pipeline, &p);
     else if (pipeline) vkDestroyPipeline(device, pipeline, NULL);
@@ -3359,8 +3601,8 @@ static int warm_recipe_make(const warm_pipeline *recipe, pass_entry **own, int b
 
 /* Background warm-up. Every pipeline the game made in the recorded sessions (bs_warmup.bin: all levels at both
  * ends of the graphics options, moving and fighting) is made once into the pipeline cache by low-priority workers
- * on the little cores while the player is in the menus or already playing, so a pipeline the game asks for later
- * is a cache hit instead of a first-sight compile on the render thread (75-115 ms frames on a Mali-G52, seconds
+ * on the little cores. Successful builds keep live handles, so later requests avoid a first-sight compile
+ * and a second pipeline creation on the render thread (75-115 ms frames on a Mali-G52, seconds
  * at a level start). The cache file keeps them for the next start, where the same pass only reads them back.
  * Before 2026-11-25 the render thread made at most 4 s of a 460-recipe list at startup (49 of them on the
  * Mali-G52). BIOSHOCK_R10_DEBUG bit 29 turns warming off; BIOSHOCK_R10_WARM_THREADS=0 restores the old startup
@@ -3369,6 +3611,7 @@ static int warm_recipe_make(const warm_pipeline *recipe, pass_entry **own, int b
 static struct {
     warm_pipeline *recipes;
     uint32_t count, next, ready, refs, workers;   /* refs: one per running worker + the starting thread's */
+    uint32_t priority, priority_done;
     int stop;
     uint64_t start_ns;
     pthread_t threads[WARM_WORKERS_MAX];
@@ -3400,53 +3643,110 @@ static void warm_release(void)
     __atomic_store_n(&warm_running, 0, __ATOMIC_RELEASE);
 }
 
+static const warm_pipeline *warm_recipe_at(uint32_t i)
+{
+    return retained ? &retained[i].recipe : &warm.recipes[i];
+}
+
 static void *warm_worker(void *arg)
 {
     (void)arg;
     r10_background_thread_setup();
     pass_entry *own = NULL;
     for (;;) {
-        if (__atomic_load_n(&warm.stop, __ATOMIC_ACQUIRE)) break;
+        if (__atomic_load_n(&warm.stop, __ATOMIC_ACQUIRE) || __atomic_load_n(&warm_memory_low, __ATOMIC_ACQUIRE)) break;
         uint32_t i = __atomic_fetch_add(&warm.next, 1, __ATOMIC_RELAXED);
         if (i >= warm.count) break;
-        if (warm_recipe_make(&warm.recipes[i], &own, 1)) __atomic_add_fetch(&warm.ready, 1, __ATOMIC_RELAXED);
+        if (warm_recipe_make(warm_recipe_at(i), retained ? &retained[i] : NULL, &own, 1)) __atomic_add_fetch(&warm.ready, 1, __ATOMIC_RELAXED);
         __atomic_add_fetch(&warm_processed, 1, __ATOMIC_RELAXED);
+        if (i < warm.priority) __atomic_add_fetch(&warm.priority_done, 1, __ATOMIC_RELEASE);
     }
     while (own) { pass_entry *e = own; own = e->next; vkDestroyRenderPass(device, e->pass, NULL); free(e); }
     warm_release();
     return NULL;
 }
 
+/* Only wait for the priority tail. A later recipe can finish before the first
+ * one, so warm_processed alone cannot tell us when that subset is complete. */
+static void warm_wait_priority(void)
+{
+    if (!warm.priority || !r10_env_int("BIOSHOCK_R10_PRELOAD", r10_env_int("PORT_OPTION_SHADER_PRELOAD", 1, 0, 1), 0, 1)) return;
+    const uint64_t epoch = void_audio_pause_state();
+    if (epoch & 1u) return;
+    const uint64_t start = r10_now_ns();
+    void_machine_lend_begin();
+    while (__atomic_load_n(&warm.priority_done, __ATOMIC_ACQUIRE) < warm.priority &&
+           __atomic_load_n(&warm_running, __ATOMIC_ACQUIRE) &&
+           void_audio_pause_state() == epoch && r10_now_ns() - start < 6000000000ull)
+        usleep(2000);
+    void_machine_lend_end();
+    R10_LOG("Vulkan: preload processed %u/%u priority pipelines in %.1f ms",
+            __atomic_load_n(&warm.priority_done, __ATOMIC_ACQUIRE), warm.priority, (r10_now_ns() - start) / 1e6);
+}
+
 static void warm_pipelines(void)
 {
     r10_warmup seed;
-    if (!pipe_warmup ||
-        !r10_shaderlib_warmup(&seed) || seed.pipeline_stride != sizeof(warm_pipeline) || !seed.pipeline_count) return;
-    uint32_t hot = pipe_reuse && seed.retained_count <= RETAINED_MAX ? seed.retained_count : 0;
-    if (hot) {
-        retained = calloc(hot, sizeof *retained);
-        if (!retained) hot = 0;
+    if (!pipe_warmup) return;
+    if (!r10_shaderlib_warmup(&seed) || seed.pipeline_stride != sizeof(warm_pipeline) || !seed.pipeline_count) {
+        r10_shaderlib_warmup_release();
+        return;
     }
-    uint32_t total = seed.pipeline_count + hot;
-    warm.recipes = malloc((size_t)total * sizeof *warm.recipes);
-    if (!warm.recipes) { r10_shaderlib_warmup_release(); free(retained); retained = NULL; return; }
+    const uint32_t hot = pipe_reuse ? seed.retained_count : 0;
+    const uint32_t total = seed.pipeline_count + hot;
+    /* The retained table doubles as the workers' list, keeping just one copy of each recipe.
+     * Without it, populate the driver's own cache and compile on first use as before. */
+    if (pipe_reuse) {
+        retained_capacity = total + LEARNED_MAX;
+        retained = calloc(retained_capacity, sizeof *retained);
+    }
+    if (!retained) warm.recipes = malloc((size_t)total * sizeof *warm.recipes);
+    if (!retained && !warm.recipes) {
+        r10_shaderlib_warmup_release();
+        R10_LOG("Vulkan: no memory for warmup list, compiling on demand");
+        return;
+    }
     uint64_t start = r10_now_ns();
-    for (uint32_t i = 0; i < total; ++i) {
-        uint32_t index = i < hot ? seed.pipeline_count + i : i - hot;
-        warm_pipeline *r = &warm.recipes[warm.count];
-        memcpy(r, seed.pipelines + (size_t)index * sizeof *r, sizeof *r);
-        if (!warm_recipe_prepare(r)) continue;
-        if (hot) {
-            const r10_lib_shader *vs = r10_shaderlib_by_hash(r->vs, 1), *ps = r10_shaderlib_by_hash(r->ps, 0);
-            if (retained_find(r, vs, ps)) continue;
-            if (i < hot) retained_add(r, vs, ps);
+    uint32_t duplicate = 0, unsupported = 0, local = 0;
+    FILE *journal = retained ? learned_open(&local) : NULL;
+    for (uint32_t i = 0; i < total + local; ++i) {
+        /* The BS1 priority tail still comes first, including its unique recipes. */
+        warm_pipeline recipe;
+        if (i < total) {
+            const uint32_t index = i < hot ? seed.pipeline_count + i : i - hot;
+            memcpy(&recipe, seed.pipelines + (size_t)index * sizeof recipe, sizeof recipe);
+        } else if (!learned_read(&journal, i - total, &recipe)) {
+            local = i - total;
+            break;
         }
-        if (pipe_audit) audit_seed(r, 0);
+        if (!warm_recipe_prepare(&recipe)) { ++unsupported; continue; }
+        if (retained) {
+            const r10_lib_shader *vs = r10_shaderlib_by_hash(recipe.vs, 1), *ps = r10_shaderlib_by_hash(recipe.ps, 0);
+            if (retained_find(&recipe, vs, ps)) { ++duplicate; continue; }
+            retained_add(&recipe, vs, ps);
+        } else warm.recipes[warm.count] = recipe;
+        if (pipe_audit) audit_seed(&recipe, 0);
+        if (i < hot) ++warm.priority;
         ++warm.count;
     }
-    if (retained_count) R10_LOG("Vulkan: retaining %u burst pipelines", (unsigned)retained_count);
+    R10_LOG("Vulkan: warmup seed %u priority %u learned %u accepted %u unsupported %u duplicate %u retained %u canon %d",
+            seed.pipeline_count, hot, local, warm.count, unsupported, duplicate, (unsigned)retained_count, pipe_canon);
     r10_shaderlib_warmup_release();
-    if (!warm.count) { free(warm.recipes); warm.recipes = NULL; return; }
+    if (!warm.count) {
+        if (journal) fclose(journal);
+        free(warm.recipes); warm.recipes = NULL;
+        free(retained); retained = NULL;
+        return;
+    }
+    if (journal) {
+        if (fseek(journal, 0, SEEK_END)) fclose(journal);
+        else {
+            pthread_mutex_lock(&learned_lock);
+            learned_file = journal;
+            learned_records = local;
+            pthread_mutex_unlock(&learned_lock);
+        }
+    }
     long cpus = sysconf(_SC_NPROCESSORS_ONLN);
     uint32_t workers = cpus >= 8 ? 2 : 1;
     const char *env = getenv("BIOSHOCK_R10_WARM_THREADS");
@@ -3454,8 +3754,9 @@ static void warm_pipelines(void)
     if (workers > WARM_WORKERS_MAX) workers = WARM_WORKERS_MAX;
     if (!workers) {   /* QA: the render thread makes the list at startup, as before (4 s at most) */
         uint32_t ready = 0;
-        for (uint32_t i = 0; i < warm.count && r10_now_ns() - start < 4000000000ull; ++i)
-            ready += (uint32_t)warm_recipe_make(&warm.recipes[i], &passes, 0);
+        for (uint32_t i = 0; i < warm.count && !__atomic_load_n(&warm_memory_low, __ATOMIC_ACQUIRE)
+             && r10_now_ns() - start < 4000000000ull; ++i)
+            ready += (uint32_t)warm_recipe_make(warm_recipe_at(i), retained ? &retained[i] : NULL, &passes, 0);
         R10_LOG("Vulkan: warmed %u/%u pipelines during startup in %.1f ms", ready, warm.count, (r10_now_ns() - start) / 1e6);
         free(warm.recipes);
         warm.recipes = NULL;
@@ -3473,8 +3774,9 @@ static void warm_pipelines(void)
         else __atomic_sub_fetch(&warm.refs, 1, __ATOMIC_ACQ_REL);
     }
     __atomic_store_n(&warm.workers, started, __ATOMIC_RELEASE);
-    R10_LOG("Vulkan: warming %u of %u recorded pipelines in the background (%u workers)", warm.count, total, started);
+    R10_LOG("Vulkan: warming %u of %u recorded pipelines in the background (%u workers)", warm.count, total + local, started);
     warm_release();
+    if (started) warm_wait_priority();
 }
 
 /* Shutdown: the workers finish the pipeline they are making; the cache is saved after them. */
@@ -3484,6 +3786,8 @@ static void warm_stop(void)
     __atomic_store_n(&warm.stop, 1, __ATOMIC_RELEASE);
     for (uint32_t i = 0; i < warm.workers; ++i) pthread_join(warm.threads[i], NULL);
     memset(&warm, 0, sizeof warm);
+    __atomic_store_n(&warm_processed, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&warm_total, 0, __ATOMIC_RELAXED);
 }
 
 
@@ -3639,6 +3943,7 @@ static void vk_draw_inner(r10_device *d, const r10_draw *dr)
     r10_shader *vs = st->vs.shader, *ps = st->ps.shader;
     if (!vs->be || (ps && !ps->be)) { DRAW_SKIP("no shader module"); return; }
     vk_program *p = program_for(vs, ps);
+    if (!p) { DRAW_SKIP("pipeline layout creation failed"); return; }
     /* A pass of other targets ends first; shader resources must be readable before the pass starts. */
     int same = cur.active && cur.dsv == st->dsv && cur.rtv_count == st->rtv_count && !memcmp(cur.rtv, st->rtv, st->rtv_count * sizeof *st->rtv);
     if (!same) end_pass();

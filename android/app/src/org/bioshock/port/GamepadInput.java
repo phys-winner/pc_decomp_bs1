@@ -30,7 +30,8 @@ final class GamepadInput {
     private int keys, hat, device = -1, logged = Integer.MIN_VALUE, rumbleMotors, rumbleLogged;
     private float leftX, leftY, rightX, rightY, leftTrigger, rightTrigger, keyLeftTrigger, keyRightTrigger;
     private boolean present, playStation, focused = true, rumblePolling;
-    private long rumbleSince;
+    private long rumbleSince, openerDownTime;
+    private boolean lookAcceleration, virtualActive;
     private final Runnable rumblePoll = new Runnable() {
         @Override public void run() {
             rumble(present && focused ? GameActivity.nativeRumble() : 0);
@@ -44,12 +45,12 @@ final class GamepadInput {
         this.connectionChanged = connectionChanged;
     }
 
-    private static boolean systemKeys(InputDevice device) {
+    static boolean systemKeys(InputDevice device) {
         if (device == null) return false;
         String name = device.getName();
         name = name == null ? "" : name.toLowerCase(java.util.Locale.ROOT);
         return name.contains("fingerprint") || name.startsWith("uinput-fpc") ||
-            name.startsWith("uinput-goodix") || name.contains("gpio-keys");
+            name.startsWith("uinput-goodix") || name.contains("gpio-keys") || name.contains("gpio_keys");
     }
 
     /** Built-in keys and composite keyboards can advertise GAMEPAD without any pad controls. */
@@ -81,6 +82,20 @@ final class GamepadInput {
     }
 
     boolean present() { return present; }
+    long openerDownTime() { return openerDownTime; }
+
+    private static boolean realController(KeyEvent event) {
+        InputDevice info = event.getDevice();
+        return info != null && !info.isVirtual() && event.getDeviceId() > 0 &&
+            (event.isFromSource(InputDevice.SOURCE_GAMEPAD) || event.isFromSource(InputDevice.SOURCE_JOYSTICK) ||
+             info.supportsSource(InputDevice.SOURCE_GAMEPAD) || info.supportsSource(InputDevice.SOURCE_JOYSTICK));
+    }
+
+    void lookAcceleration(boolean enabled) {
+        if (lookAcceleration == enabled) return;
+        lookAcceleration = enabled;
+        if (present && (rightX != 0 || rightY != 0)) submit();
+    }
 
     /** Android may tag a pad's arrows DPAD, or a keyboard's arrows with composite source bits. */
     private static boolean padDirection(KeyEvent event) {
@@ -140,8 +155,9 @@ final class GamepadInput {
         int left = Math.round(255 * Math.max(leftTrigger, keyLeftTrigger));
         int right = Math.round(255 * Math.max(rightTrigger, keyRightTrigger));
         // Android Y grows downwards; XInput's thumb Y is up positive.
-        GameActivity.nativeGamepad(present, playStation, keys | hat, left, right,
-            stick(leftX), stick(-leftY), stick(rightX), stick(-rightY));
+        float gain = lookAcceleration ? TouchInput.accelerationGain(2.5f * Math.min(1, (float)Math.hypot(rightX, rightY))) : 1;
+        GameActivity.nativeGamepad(present || virtualActive, playStation, keys | hat, left, right,
+            stick(leftX), stick(-leftY), stick(rightX * gain), stick(-rightY * gain));
         if (present && !rumblePolling) { rumblePolling = true; handler.postDelayed(rumblePoll, RUMBLE_POLL_MS); }
     }
 
@@ -154,15 +170,30 @@ final class GamepadInput {
         if (bit == 0 && !trigger) return false;
         if (systemKeys(event.getDevice()) || KeyboardBindings.mislabeledVk(event) != 0) return false;
         if ((bit & 15) != 0 && !padDirection(event)) return false;
-        note(event);
         if (event.getRepeatCount() > 0) return true;
         boolean down = action == KeyEvent.ACTION_DOWN && (event.getFlags() & KeyEvent.FLAG_CANCELED) == 0;
         if (code == KeyEvent.KEYCODE_BUTTON_L2) keyLeftTrigger = down ? 1 : 0;
         else if (code == KeyEvent.KEYCODE_BUTTON_R2) keyRightTrigger = down ? 1 : 0;
         else keys = down ? keys | bit : keys & ~bit;
-        submitConnected();
+        if (realController(event)) {
+            note(event);
+            if (!present && down) openerDownTime = event.getDownTime();
+            submitConnected();
+        } else if (present) submit();
+        else {
+            // A virtual key must reach XInput but must not trigger the device dialog.
+            virtualActive = true;
+            submit();
+            handler.removeCallbacks(dropVirtual);
+            if (keys == 0 && keyLeftTrigger == 0 && keyRightTrigger == 0)
+                handler.postDelayed(dropVirtual, 800);
+        }
         return true;
     }
+
+    private final Runnable dropVirtual = () -> {
+        if (virtualActive && !present) release(false);
+    };
 
     /** Sticks, analog triggers and a hat D-pad: true when used, so no DPAD key synthesis follows. */
     boolean motion(MotionEvent event) {
@@ -187,6 +218,7 @@ final class GamepadInput {
 
     private void submitConnected() {
         boolean arrived = !present;
+        virtualActive = false;
         present = true;
         submit();
         if (arrived) handler.post(connectionChanged);
@@ -217,7 +249,9 @@ final class GamepadInput {
         rumble(0);
         keys = hat = 0;
         leftX = leftY = rightX = rightY = leftTrigger = rightTrigger = keyLeftTrigger = keyRightTrigger = 0;
-        if (present || stillAttached) {
+        if (!stillAttached) openerDownTime = 0;
+        if (present || stillAttached || virtualActive) {
+            virtualActive = false;
             present = stillAttached;
             GameActivity.nativeGamepad(present, playStation, 0, 0, 0, 0, 0, 0, 0);
         }

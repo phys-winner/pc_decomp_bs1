@@ -14,6 +14,7 @@ import android.hardware.display.DisplayManager;
 import android.provider.Settings;
 import android.view.Display;
 import android.view.Gravity;
+import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
@@ -120,12 +121,15 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private int displayHeight;
     private String userdataProfile = "userdata";
     private Launch launch;
+    private boolean russianLauncher;
     private FrameLayout root;
     private FpsOverlay fpsOverlay;
     private AlertDialog inputDialog;
     private AlertDialog pauseDialog;
     private Runnable afterPauseDialog;
-    private boolean activityResumed,externalInputAttached,inputPrompted;
+    private boolean activityResumed,inputPrompted;
+    private static final int PAD = 1, KEYBOARD = 2, MOUSE = 4;
+    private int externalInputs;
     private int pauseShortcutKey;
 
     static String userdataName(String requested) {
@@ -354,13 +358,14 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             result = preferences.getBoolean(key, true) ? "1" : "0";
             break;
         case "touchuse":
+        case "touchdiary":
         case "touchweaponbar":
         case "touchmore": {
             String displayKey = "touchDisplay" + ("touchweaponbar".equals(key) ? TouchLayout.NAMES[TouchLayout.INVENTORY] :
                 key.substring("touch".length()));
             int mode = preferences.getInt(displayKey, -1);
             boolean shown = TouchLayout.validDisplay(mode) ? (mode & TouchLayout.ON_SCREEN) != 0 :
-                preferences.getBoolean(key, !"touchmore".equals(key));
+                preferences.getBoolean(key, !"touchmore".equals(key) && !"touchdiary".equals(key));
             if (value != null) {
                 if (!"0".equals(value) && !"1".equals(value)) return null;
                 shown = "1".equals(value);
@@ -376,6 +381,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         case "touchinverty":
         case "touchaimassist":
         case "touchstaticstick":
+        case "padlookacceleration":
+        case "touchswipeswitch":
+        case "touchcontextuse":
         case "reloaddoubletap":
         case "ammoswitchbutton":
         case "weaponswitch":
@@ -545,6 +553,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             handler.post(() -> {
                 if (currentActivity != this) return;
                 if ("fpslimit".equals(key)) applyFrameRate();
+                if ("padlookacceleration".equals(key) && gamepad != null)
+                    gamepad.lookAcceleration(preferences.getBoolean(key, false));
                 if (controls != null) controls.requestSettingsReload();
             });
         }
@@ -712,7 +722,11 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 handler.post(() -> {
                     settingsRefreshPending = false;
                     if (!settingsIO.isShutdown() && !isFinishing() && controls != null) {
-                        if (changed) { applyFrameRate(); controls.requestSettingsReload(); }
+                        if (changed) {
+                            applyFrameRate();
+                            if (gamepad != null) gamepad.lookAcceleration(portPreferences.getBoolean("padLookAcceleration", false));
+                            controls.requestSettingsReload();
+                        }
                         if (edit) controls.requestLayoutEditor();
                     }
                 });
@@ -727,6 +741,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private final Runnable progress = new Runnable() {
+        private int lastWarmupPercent = -1;
+
         @Override public void run() {
             if (!started) return;
             /* The selected renderer did not start or lost its GPU device (android/render10/r10_failure.c, the
@@ -747,7 +763,15 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 status.setVisibility(View.GONE);
                 if (launch != null) launch.firstFrame(root);
                 offerTouchVisibility();
-            } else if (result != Integer.MIN_VALUE) {
+            } else if (result == Integer.MIN_VALUE) {
+                long snapshot = nativeShaderProgress();
+                int percent = ShaderProgress.compiling(snapshot) ? ShaderProgress.percent(snapshot) : -1;
+                if (percent != lastWarmupPercent) {
+                    lastWarmupPercent = percent;
+                    status.setText(launchText("Loading BioShock", "Загрузка BioShock") + " — " + renderer
+                        + (percent < 0 ? "…" : launchText(" · Shaders ", " · Шейдеры ") + percent + "%"));
+                }
+            } else {
                 if (result == 0) CrashReport.plannedStop(GameActivity.this, "exit 0");
                 else if (getIntent().getBooleanExtra(CrashReport.EXTRA_WATCHED, false)) {
                     /* The crash watcher reports the code with bioshock.log; this process ends after the result. */
@@ -757,8 +781,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                     handler.postDelayed(() -> android.os.Process.killProcess(android.os.Process.myPid()), 1000);
                     return;
                 }
-                String message = "Игра остановилась. Код " + result + ".";
-                if (crashMonitoring()) message += " Журнал сохранён в " + userdataProfile + "/bioshock.log.";
+                String message = launchText("The game stopped with code ", "Игра остановилась с кодом ") + result + ".";
+                if (crashMonitoring()) message += launchText(" Log saved to ", " Журнал сохранён в ") + userdataProfile + "/bioshock.log.";
                 status.setText(message);
                 status.setVisibility(View.VISIBLE);
                 if (launch != null) launch.exited(result);
@@ -772,16 +796,34 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         return "RUS".equals(portPreferences.getString("language", "RUS")) ? russian : english;
     }
 
+    // Startup messages can precede a readable game profile or a working language pack.
+    private String launchText(String english, String russian) {
+        return russianLauncher ? russian : english;
+    }
+
     private void inputDevicesChanged() {
         if (mouse != null) mouse.devicesChanged();
         updateControllerPrompt();
     }
 
+    private int connectedInputs() {
+        int found = gamepad != null && gamepad.present() ? PAD : 0;
+        for (int id : InputDevice.getDeviceIds()) {
+            InputDevice device = InputDevice.getDevice(id);
+            if (id <= 0 || device == null || device.isVirtual() || GamepadInput.systemKeys(device)) continue;
+            if (GamepadInput.isGamepad(device)) found |= PAD;
+            else if (KeyboardBindings.alphabeticDevice(device)) found |= KEYBOARD;
+            else if (PhysicalMouse.mouseSource(device.getSources()) &&
+                     (Build.VERSION.SDK_INT < 29 || device.isExternal())) found |= MOUSE;
+        }
+        return found;
+    }
+
     private void updateControllerPrompt() {
-        boolean external = gamepad != null && gamepad.present();
-        if (external != externalInputAttached) {
-            externalInputAttached = external;
-            inputPrompted = false;
+        int now = connectedInputs(), before = externalInputs;
+        if (now != before) {
+            externalInputs = now;
+            if ((now & ~before) != 0 || now == 0 || inputDialog != null) inputPrompted = false;
             if (inputDialog != null) inputDialog.dismiss();
         }
         offerTouchVisibility();
@@ -789,24 +831,30 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
 
     private void offerTouchVisibility() {
         if (!started || portPreferences == null) return;
-        boolean external = externalInputAttached;
+        final int inputs = externalInputs;
+        boolean external = inputs != 0;
         if (inputPrompted || !activityResumed || !hasWindowFocus() || inputDialog != null || pauseDialog != null ||
             controls == null || !controls.canOfferInputPrompt() || nativeStatus() != Integer.MAX_VALUE) return;
         inputPrompted = true;
         if (!shouldOfferTouch(external, portPreferences.getBoolean("touchEnabled", true)) ||
-            portPreferences.getBoolean("touchInputPromptDisabled", false)) return;
+            (external && portPreferences.getBoolean("touchInputPromptDisabled", false))) return;
+        final long opener = (inputs & PAD) != 0 && gamepad != null ? gamepad.openerDownTime() : 0;
         controls.release();
         nativePause(true);
         AlertDialog.Builder builder = new AlertDialog.Builder(this);
         android.widget.CheckBox remember = new android.widget.CheckBox(builder.getContext());
         remember.setText(text("Don't ask again", "Больше не предлагать"));
+        if (external) builder.setView(remember);
         inputDialog = builder
             .setTitle(text("On-screen controls", "Наэкранное управление"))
-            .setMessage(external ? text("A controller is connected. Hide the on-screen controls?",
+            .setMessage((inputs & PAD) != 0 ? text("A controller is connected. Hide the on-screen controls?",
                 "Подключён геймпад. Скрыть наэкранное управление?") :
-                text("No controller detected. Show the on-screen controls?",
-                "Геймпад не обнаружен. Показать наэкранное управление?"))
-            .setView(remember)
+                (inputs & KEYBOARD) != 0 ? text("A keyboard is connected. Hide the on-screen controls?",
+                "Подключена клавиатура. Скрыть наэкранное управление?") :
+                (inputs & MOUSE) != 0 ? text("A mouse is connected. Hide the on-screen controls?",
+                "Подключена мышь. Скрыть наэкранное управление?") :
+                text("No external controls detected. Show the on-screen controls?",
+                "Внешние устройства ввода отключены. Показать наэкранное управление?"))
             .setNegativeButton(text("Keep current settings", "Оставить как есть"), (dialog, which) -> {
                 if (remember.isChecked()) {
                     portPreferences.put("touchInputPromptDisabled", true);
@@ -814,12 +862,16 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 }
             })
             .setPositiveButton(external ? text("Hide controls", "Скрыть кнопки") : text("Show controls", "Показать кнопки"), (dialog, which) -> {
-                if (external != externalInputAttached) return;
+                if (inputs != externalInputs) return;
                 portPreferences.put("touchEnabled", !external);
                 if (remember.isChecked()) portPreferences.put("touchInputPromptDisabled", true);
                 savePortSettings(null);
                 controls.reloadSettings();
             }).create();
+        if (!external) inputDialog.setCanceledOnTouchOutside(false);
+        inputDialog.setOnKeyListener((dialog, keyCode, event) ->
+            opener != 0 && event.getDownTime() == opener &&
+            (keyCode == KeyEvent.KEYCODE_BUTTON_A || keyCode == KeyEvent.KEYCODE_DPAD_CENTER));
         inputDialog.setOnDismissListener(dialog -> {
             inputDialog = null;
             if (started && activityResumed && surfaceReady && pauseDialog == null) {
@@ -829,6 +881,13 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             immersive();
         });
         inputDialog.show();
+        if ((inputs & (PAD | KEYBOARD)) != 0) {
+            // A or Enter should answer the question, not check "Don't ask again".
+            android.widget.Button answer = inputDialog.getButton(AlertDialog.BUTTON_POSITIVE);
+            answer.setFocusableInTouchMode(true);
+            answer.requestFocus();
+            answer.setOnFocusChangeListener((view, focused) -> { if (!focused) view.setFocusableInTouchMode(false); });
+        }
     }
 
     static boolean shouldOfferTouch(boolean external, boolean touchEnabled) {
@@ -884,25 +943,30 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         CrashReport.recordGameStart(this, getIntent().getBooleanExtra(CrashReport.EXTRA_WATCHED, false)
             ? getIntent().getLongExtra(CrashReport.EXTRA_STARTED, 0) : 0);
         launch = Launch.attach(this);
+        russianLauncher = "ru".equals(Launch.language(this));
         System.loadLibrary("bioshock");
         setVolumeControlStream(android.media.AudioManager.STREAM_MUSIC);
         try {
             File external = getExternalFilesDir(null);
-            if (external == null) throw new IOException("App storage is unavailable");
+            if (external == null) throw new IOException(launchText("App storage is unavailable", "Хранилище приложения недоступно"));
             LauncherHooks.ensureLayout(this, gameFolder());
             userdataFolder = LauncherHooks.profile(this, gameFolder()).getParentFile();
             if (!getSharedPreferences("bioshock_paths", MODE_PRIVATE).edit()
                     .putString("gameFolder", userdataFolder.getAbsolutePath()).commit())
-                throw new IOException("Cannot remember the profile location");
+                throw new IOException(launchText("Cannot remember the profile location", "Не удалось сохранить путь к профилю"));
             userdataProfile = userdataName(getIntent().getStringExtra("userdata"));
-            if (userdataProfile == null) throw new IOException("Invalid QA profile name");
+            if (userdataProfile == null) throw new IOException(launchText("Invalid QA profile name", "Неверное имя тестового профиля"));
             PortCrypto.init(external);
             portPreferences = new PortPreferences(new File(userdataFolder, userdataProfile));
             portPreferences.put("language", "rus".equals(Launch.option(this, "game_language")) ? "RUS" : "INT");
+            if ("1".equals(Launch.option(this, "potato"))) {
+                portPreferences.useLowGraphics();
+                android.util.Log.i("BioShock", "Low graphics preset: renderScale=50, upscaler=0 (session only)");
+            }
         } catch (IOException error) {
             if (launch != null) launch.failed(error.getMessage());
-            new AlertDialog.Builder(this).setTitle("Хранилище BioShock").setMessage(error.getMessage())
-                .setPositiveButton("Закрыть", (dialog, which) -> finish()).setCancelable(false).show();
+            new AlertDialog.Builder(this).setTitle(launchText("BioShock storage", "Хранилище BioShock")).setMessage(error.getMessage())
+                .setPositiveButton(launchText("Close", "Закрыть"), (dialog, which) -> finish()).setCancelable(false).show();
             return;
         }
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -927,6 +991,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         mouse = new PhysicalMouse(controls, handler, () -> started && activityResumed && surfaceReady &&
             hasWindowFocus() && inputDialog == null && pauseDialog == null && !controls.usesAndroidPointer());
         gamepad = new GamepadInput(handler, this::updateControllerPrompt);
+        gamepad.lookAcceleration(portPreferences.getBoolean("padLookAcceleration", false));
         status = new TextView(this);
         status.setTextColor(0xFFFFFFFF);
         status.setBackgroundColor(0xC0000000);
@@ -986,7 +1051,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
 
     private void startIfReady() {
         if (started || !surfaceReady || renderer == null || displayWidth <= 0 || displayHeight <= 0 || displayWidth < displayHeight) return;
-        if (fpsLimit() < 1) { refuse("Ожидание поддерживаемой частоты дисплея…"); return; }
+        if (fpsLimit() < 1) { refuse(launchText("Waiting for a supported display refresh rate…", "Ожидание поддерживаемой частоты дисплея…")); return; }
         File obbDirectory = getObbDir();
         boolean packedData = obbDirectory != null &&
             new File(obbDirectory, "main.1.org.bioshock.port.obb").isFile() &&
@@ -995,12 +1060,13 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             hasEmbeddedAsset("patch.1.org.bioshock.port.obb");
         File game = gameFolder();
         if (!packedData && !new File(game, "Builds/Release/Bioshock.exe").isFile() && !archiveMounted()) {
-            refuse("Не найдены данные игры: выберите папку или ZIP BioShock в лаунчере.");
+            refuse(launchText("Game data missing. Select the BioShock folder or ZIP in the launcher.",
+                "Не найдены данные игры. Выберите папку или ZIP BioShock в лаунчере."));
             return;
         }
         File userdata = new File(userdataFolder, userdataProfile);
         if (!userdata.isDirectory() && !userdata.mkdirs()) {
-            refuse("Не удалось создать userdata в папке игры.");
+            refuse(launchText("Could not create the profile folder", "Не удалось создать папку профиля") + " " + userdataProfile + ".");
             return;
         }
         String obbPath = obbDirectory != null ? obbDirectory.getAbsolutePath() : "";
@@ -1010,7 +1076,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             String language = GameLanguage.text(Launch.option(this, "game_language"));
             String voice = GameLanguage.voice(language, Launch.option(this, "voice_language"));
             java.util.List<String> missing = GameLanguage.missing(game, language, voice);
-            if (!missing.isEmpty()) throw new IOException("Не найдены файлы языка: " + missing.get(0));
+            if (!missing.isEmpty()) throw new IOException(launchText("Missing language file", "Не найден файл языка") + " — " + missing.get(0));
             NativeProfile.initialize(userdata, displayWidth, displayHeight,
                 () -> getAssets().open("native-profile-default.ini"), language);
             NativeProfile.seedMobileShaders(userdata, false, null);
@@ -1018,14 +1084,14 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             if (crashMonitoring() && getIntent().getBooleanExtra(CrashReport.EXTRA_WATCHED, false)) CrashReport.rememberSessionLog(this, new File(userdata, SessionLog.LOG));
             error = nativePortOverlay(preparePortOverlay(), false);
         } catch (IOException failure) {
-            refuse("Не удалось подготовить настройки игры: " + failure.getMessage());
+            refuse(launchText("Could not prepare game settings", "Не удалось подготовить настройки игры") + " — " + failure.getMessage());
             return;
         }
         if (error == 0) error = nativeConfigure(fpsLimit(), 250, 50, false);
         boolean initialHighRefresh = preferHighRefresh();
         if (error == 0) error = nativeStart(getAssets(), userdata.getAbsolutePath(), obbPath, renderer, false, displayWidth, displayHeight);
         if (error != 0) {
-            refuse("Не удалось запустить игровой поток: " + error);
+            refuse(launchText("Could not start the game thread. Error ", "Не удалось запустить игровой поток. Код ") + error);
             return;
         }
         started = true;
@@ -1038,7 +1104,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             fpsOverlay.start();
         }
         status.setClickable(false);
-        status.setText("Загрузка BioShock — " + renderer + "…");
+        status.setText(launchText("Loading BioShock", "Загрузка BioShock") + " — " + renderer + "…");
         handler.post(progress);
     }
 

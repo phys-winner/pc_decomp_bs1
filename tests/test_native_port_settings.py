@@ -83,6 +83,7 @@ class QueueHandler {
 }
 class ControlCheck {int reloads,editors;void requestSettingsReload(){++reloads;}void requestLayoutEditor(){++editors;}}
 class GameControls extends ControlCheck {float hudControlClearStage(){return 112f;}}
+class GamepadInput {boolean accelerated;void lookAcceleration(boolean value){accelerated=value;}}
 class Toast {
     static final int LENGTH_LONG=1;
     static int shown;
@@ -114,6 +115,7 @@ class GameActivity {
     static String preparedOverlay;
     final QueueHandler handler=new QueueHandler();
     final GameControls controls=new GameControls();
+    final GamepadInput gamepad=new GamepadInput();
     final Resources resources=new Resources();Resources getResources(){return resources;}
     final ExecutorService settingsIO=Executors.newSingleThreadExecutor();
     final AssetsCheck assets=new AssetsCheck();
@@ -181,6 +183,14 @@ public class NativePortCheck {
         assert new PortPreferences(a.files).getFloat("touchSensitivity",0)==0.23f;
         assert GameActivity.portSetting("touchStickDeadZone","13").equals("13");
         assert GameActivity.portSetting("touchStickDeadZone","41")==null;
+        for(String key:new String[]{"padLookAcceleration","touchSwipeSwitch","touchContextUse","touchDiary"}) {
+            assert GameActivity.portSetting(key,null).equals("0");
+            assert GameActivity.portSetting(key,"2")==null;
+            assert GameActivity.portSetting(key,"1").equals("1");
+            assert new PortPreferences(a.files).getBoolean(key,false);
+        }
+        assert !a.gamepad.accelerated;
+        a.handler.drain();assert a.gamepad.accelerated;
         assert GameActivity.renderResolutions(2401,1080).equals("100=2401 x 1080 (100%)");
         assert GameActivity.portSetting("renderResolutions","1920 x 864")==null;
         assert GameActivity.portSetting("reloadRadial",null).equals("0");
@@ -260,6 +270,9 @@ public class NativePortCheck {
         assert GameActivity.portSetting("touchUse",null).equals("0");
         assert GameActivity.portSetting("touchUse","1").equals("1");
         assert a.portPreferences.getInt("touchDisplayuse",-1)==(TouchLayout.ON_SCREEN|TouchLayout.IN_RADIAL);
+        assert GameActivity.portSetting("touchDiary",null).equals("0");
+        assert GameActivity.portSetting("touchDiary","1").equals("1");
+        assert a.portPreferences.getInt("touchDisplaydiary",-1)==(TouchLayout.ON_SCREEN|TouchLayout.IN_RADIAL);
         assert GameActivity.portSetting("touchWeaponBar",null).equals("0");
         assert GameActivity.portSetting("touchWeaponBar","1").equals("1");
         assert new PortPreferences(a.files).getInt("touchDisplayinventory",-1)==(TouchLayout.ON_SCREEN|TouchLayout.IN_RADIAL);
@@ -354,6 +367,7 @@ package org.bioshock.port.launcher;
 import android.content.Context;
 public interface PortHooks {String renderer(Context context);void setRenderer(Context context,String mode);void migrate(Context context);String optionProblem(Context context,String key,String value);java.util.List<String> missing(Context context,String distribution,String part,java.io.File folder);
     String rendererWarning(Context context,String mode,String gpu,String driver);
+    boolean decodesOriginalTextures(String mode);
     default void prepare(Context context,String distribution,android.content.Intent intent){}}
 ''',
             "org/bioshock/port/launcher/Launch.java": r'''
@@ -377,6 +391,16 @@ public class LauncherRendererCheck {
         PortPreferences legacy=new PortPreferences(new File(a,"userdata"));legacy.put("renderer","dxvk-turnip");legacy.put("keep","A");legacy.save();
         PortPreferences selected=new PortPreferences(new File(b,"userdata"));selected.put("renderer","gles");selected.put("keep","B");selected.save();
         LauncherHooks hooks=new LauncherHooks();Launch.selected=a;assert hooks.renderer(context).equals("vulkan-turnip"):"A legacy DXVK name reads as its Vulkan mode";
+        for (String mode:new String[]{"gles","vulkan","vulkan-turnip","vulkan-panvk"}) assert hooks.decodesOriginalTextures(mode);
+        assert !hooks.decodesOriginalTextures("unknown");
+        assert hooks.rendererWarning(context,"vulkan","Mali-G51","").contains("OpenGL ES");
+        assert hooks.rendererWarning(context,"gles","Mali-G51","v1.r18p0").contains("texture cache");
+        assert hooks.rendererWarning(context,"vulkan-panvk","Mali-G51",null)==null;
+        assert hooks.rendererWarning(context,"gles",null,null)==null;
+        assert hooks.renderer(context).equals("vulkan-turnip"):"A warning must never change the selected driver";
+        assert hooks.optionProblem(context,"game_language","rus").contains("Localizedrus.lbf");
+        assert hooks.optionProblem(context,"voice_language","rus").contains("0-lighthouse_rus.bsm");
+        assert hooks.optionProblem(context,"game_language","int")==null;
         Launch.selected=b;assert hooks.renderer(context).equals("gles"):"Selected B must win while legacy path remains A";
         hooks.setRenderer(context,"dxvk");
         assert new PortPreferences(new File(b,"userdata")).getString("renderer",null).equals("dxvk");

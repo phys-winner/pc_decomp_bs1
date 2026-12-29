@@ -56,10 +56,37 @@ class PlayStationPromptCheck {
     def test_external_input_detection_and_dialog_lifecycle(self):
         activity = (ROOT / "android/app/src/org/bioshock/port/GameActivity.java").read_text(encoding="utf-8")
         methods = "\n".join(touch_checks.TouchControlsTest._method(activity, name) for name in (
-            "private void updateControllerPrompt()", "private void offerTouchVisibility()", "static boolean shouldOfferTouch("))
-        methods = methods.replace("android.widget.CheckBox", "CheckBox")
+            "private int connectedInputs()", "private void updateControllerPrompt()", "private void offerTouchVisibility()", "static boolean shouldOfferTouch("))
+        methods = methods.replace("android.widget.", "")
         source = r'''
-class GamepadInput {boolean attached; boolean present(){return attached;}}
+class InputDevice {
+    static int[] ids={};
+    int id;
+    static int[] getDeviceIds(){return ids;}
+    static InputDevice getDevice(int id){InputDevice d=new InputDevice();d.id=id;return d;}
+    boolean isVirtual(){return id==9;}boolean isExternal(){return id!=8;}
+    int getSources(){return id;}
+}
+class GamepadInput {
+    boolean attached; boolean present(){return attached;}
+    long openerDownTime(){return 100;}
+    static boolean systemKeys(InputDevice d){return d.id==7;}
+    static boolean isGamepad(InputDevice d){return d.id==1;}
+}
+class KeyboardBindings {static boolean alphabeticDevice(InputDevice d){return d.id==2||d.id==7||d.id==9;}}
+class PhysicalMouse {static boolean mouseSource(int sources){return sources==4||sources==8;}}
+class Build {static class VERSION {static int SDK_INT=30;}}
+class KeyEvent {
+    static int KEYCODE_BUTTON_A=96,KEYCODE_DPAD_CENTER=23;
+    long time;KeyEvent(long time){this.time=time;}long getDownTime(){return time;}
+}
+class Button {
+    interface Focus {void onFocus(Button view,boolean focused);}
+    boolean focused,focusable;
+    void setFocusableInTouchMode(boolean enabled){focusable=enabled;}
+    void requestFocus(){focused=focusable;}
+    void setOnFocusChangeListener(Focus change){}
+}
 class CheckBox {boolean checked;CheckBox(Object context){}void setText(String text){}boolean isChecked(){return checked;}}
 class Preferences {
     boolean enabled=true,disabled;
@@ -68,6 +95,12 @@ class Preferences {
 }
 class Controls {boolean ready=true;int releases,reloads,gyroRefreshes;boolean canOfferInputPrompt(){return ready;}void release(){++releases;}void reloadSettings(){++reloads;}void refreshGyro(){++gyroRefreshes;}}
 class AlertDialog {
+    static final int BUTTON_POSITIVE=1;
+    interface Keys {boolean onKey(Object dialog,int code,KeyEvent event);}
+    Keys keys;Button answer=new Button();boolean outside=true;
+    void setOnKeyListener(Keys listener){keys=listener;}
+    void setCanceledOnTouchOutside(boolean enabled){outside=enabled;}
+    Button getButton(int code){assert code==BUTTON_POSITIVE;return answer;}
     interface Click{void click(Object d,int which);}interface Dismiss{void dismiss(Object d);}
     Click positive,negative;Dismiss dismissed;boolean shown;CheckBox remember;
     void show(){shown=true;}void dismiss(){if(shown){shown=false;if(dismissed!=null)dismissed.dismiss(this);}}
@@ -82,18 +115,24 @@ class AlertDialog {
 }
 public class InputDialogCheck {
     final GamepadInput gamepad=new GamepadInput();
-    boolean started=true,activityResumed=true,surfaceReady=true,focused=true,externalInputAttached,inputPrompted,paused;
+    static final int PAD=1,KEYBOARD=2,MOUSE=4;int externalInputs;
+    boolean started=true,activityResumed=true,surfaceReady=true,focused=true,inputPrompted,paused;
     int status=Integer.MAX_VALUE,pauses,saves;AlertDialog inputDialog,pauseDialog;final Controls controls=new Controls();final Preferences portPreferences=new Preferences();
     boolean hasWindowFocus(){return focused;}int nativeStatus(){return status;}void nativePause(boolean p){paused=p;++pauses;}
     String text(String a,String b){return a;}void savePortSettings(Object x){++saves;}void immersive(){}
     /* METHODS */
     public static void main(String[]args){
         InputDialogCheck a=new InputDialogCheck();
+        InputDevice.ids=new int[]{-1,0,7,8,9};assert a.connectedInputs()==0;
+        InputDevice.ids=new int[]{1,2,4};assert a.connectedInputs()==(PAD|KEYBOARD|MOUSE);
+        InputDevice.ids=new int[]{};
         a.gamepad.attached=true;a.controls.ready=false;a.updateControllerPrompt();
         assert !a.inputPrompted&&a.inputDialog==null;
         a.controls.ready=true;a.focused=false;a.offerTouchVisibility();assert !a.inputPrompted;
         a.focused=true;a.offerTouchVisibility();assert a.paused&&a.inputDialog.shown&&a.controls.releases==1&&a.controls.gyroRefreshes==0;
         AlertDialog first=a.inputDialog;a.offerTouchVisibility();assert a.inputDialog==first;
+        assert first.answer.focused&&first.keys.onKey(first,96,new KeyEvent(100));
+        assert first.keys.onKey(first,23,new KeyEvent(100))&&!first.keys.onKey(first,96,new KeyEvent(200));
         first.negative.click(first,0);first.dismiss();a.offerTouchVisibility();
         assert a.portPreferences.enabled&&a.saves==0&&!a.paused&&a.inputDialog==null&&a.controls.gyroRefreshes==1;
         a.gamepad.attached=false;a.updateControllerPrompt();assert a.inputDialog==null;
@@ -103,8 +142,16 @@ public class InputDialogCheck {
         show.negative.click(show,0);show.dismiss();assert !a.portPreferences.enabled&&a.saves==1;
         a.gamepad.attached=true;a.updateControllerPrompt();assert a.inputDialog==null;
         a.gamepad.attached=false;a.updateControllerPrompt();show=a.inputDialog;
-        show.remember.checked=true;show.positive.click(show,1);show.dismiss();
-        assert a.portPreferences.enabled&&a.portPreferences.disabled&&a.saves==2&&a.controls.reloads==2;
+        assert show.remember==null&&!show.outside;
+        show.positive.click(show,1);show.dismiss();
+        assert a.portPreferences.enabled&&!a.portPreferences.disabled&&a.saves==2&&a.controls.reloads==2;
+        InputDevice.ids=new int[]{2};a.updateControllerPrompt();hide=a.inputDialog;
+        assert hide.answer.focused;
+        hide.remember.checked=true;hide.positive.click(hide,1);hide.dismiss();
+        assert a.portPreferences.disabled&&!a.portPreferences.enabled;
+        InputDevice.ids=new int[]{4};a.updateControllerPrompt();assert a.inputDialog==null;
+        InputDevice.ids=new int[]{};a.updateControllerPrompt();show=a.inputDialog;
+        assert show!=null&&!show.outside;show.positive.click(show,1);show.dismiss();
         a.gamepad.attached=true;a.updateControllerPrompt();assert a.inputDialog==null;
         a.portPreferences.disabled=false;a.gamepad.attached=false;a.updateControllerPrompt();
         a.gamepad.attached=true;a.updateControllerPrompt();assert a.inputDialog!=null;

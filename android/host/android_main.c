@@ -35,6 +35,8 @@ static jmethodID crypto_transform, crypto_adapter_mac;
 static jclass settings_class;
 static jmethodID settings_callback;
 extern void ut3_openal_pause(int paused) __attribute__((weak));
+extern void r10_gles_journal_pause(void) __attribute__((weak));
+extern void r10_vk_journal_pause(void) __attribute__((weak));
 extern void ut3_openal_log_stats(void) __attribute__((weak));
 extern void ut3_adpf_cancel(int blocked);
 extern void ut3_adpf_thread_close(void);
@@ -442,7 +444,11 @@ JNIEXPORT void JNICALL Java_org_bioshock_port_GameActivity_nativePause(JNIEnv *e
     ut3_adpf_cancel(!void_android_render_ready());
     /* Android moves the process between cpusets here, which resets thread masks. */
     void_guest_affinity_refresh();
-    if (pause) release_input();
+    if (pause) {
+        release_input();
+        if (r10_gles_journal_pause) r10_gles_journal_pause();
+        if (r10_vk_journal_pause) r10_vk_journal_pause();
+    }
     if (ut3_openal_pause) ut3_openal_pause(pause != JNI_FALSE);
     update_guest_clock();
 }
@@ -594,6 +600,8 @@ JNIEXPORT jint JNICALL Java_org_bioshock_port_GameActivity_nativeStart(JNIEnv *e
                                                "BIOSHOCK_MACHINE_STATS", "BIOSHOCK_WAIT_RELEASE_FIRST",
                                                "BIOSHOCK_ENGINE_SINGLE_CORE",
                                                "BIOSHOCK_API_STATS", "BIOSHOCK_SHADERLIB10", "BIOSHOCK_R10_SHADERS", "BIOSHOCK_R10_SHADER_TRACE", "BIOSHOCK_R10_TRACE", "BIOSHOCK_R10_DEBUG", "BIOSHOCK_R10_OCCLUSION_WAIT", "BIOSHOCK_R10_WARM_THREADS",
+                                               "BIOSHOCK_SITE_CACHE", "BIOSHOCK_R10_PIPE_CANON", "BIOSHOCK_R10_PRELOAD",
+                                               "BIOSHOCK_RHI_NATIVE", "BIOSHOCK_FLASH_LOOKUP", "BIOSHOCK_ATLAS_PACKER", "BIOSHOCK_FMOD_NATIVE",
                                                "BIOSHOCK_R10_OCCLUSION_PENDING_FRAMES", "BIOSHOCK_R10_OCCLUSION_PENDING_PERIOD",
                                                "BIOSHOCK_R10_FULL_EFFECTS", "BIOSHOCK_R10_VERIFY_STREAM", "BIOSHOCK_R10_STREAM_FIX", "BIOSHOCK_R10_PIPE_AUDIT", "BIOSHOCK_R10_PIPE_REUSE", "BIOSHOCK_PANVK_OPTS",
                                                "BIOSHOCK_DUMP_PROPERTIES", "BIOSHOCK_DSOUND_STALL", "BIOSHOCK_HOLD_SAMPLER",

@@ -122,7 +122,10 @@ int main(void) {
         device = (ROOT / "android/render10/r10_device.c").read_text()
         # Counter increment is outside the success branch; a failed recipe is processed too.
         self.assertRegex(vk, r'if \(warm_recipe_make[^\n]+\n\s*__atomic_add_fetch\(&warm_processed, 1,')
-        self.assertIn('++i, __atomic_add_fetch(&gl_warm_done, 1, __ATOMIC_RELAXED)', gl)
+        # Background rechecks include the startup prefix. Progress must neither
+        # rewind when the worker begins nor count those same pairs a second time.
+        self.assertIn('const uint32_t reported = __atomic_load_n(&gl_warm_done, __ATOMIC_RELAXED)', gl)
+        self.assertIn('++i, __atomic_store_n(&gl_warm_done, i < reported ? reported : i, __ATOMIC_RELAXED)', gl)
         self.assertIn('if (!access(cache, F_OK)) { ++present; continue; }', gl)
         for source, prefix in ((vk, 'warm'), (gl, 'gl_warm')):
             self.assertIn(f'__atomic_store_n(&{prefix}_running, 0, __ATOMIC_RELEASE)', source)

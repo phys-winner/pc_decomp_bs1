@@ -22,13 +22,15 @@ class GamepadMouseRoutingTest(unittest.TestCase):
             'static boolean alphabeticDevice(KeyEvent', 'static boolean alphabeticDevice(InputDevice',
             'static int mislabeledVk(', 'static int scanVk('))
         mouse_methods = '\n'.join(extract(mouse, x) for x in (
-            'private static boolean mouseSource(', 'private static boolean isMouse(',
+            'static boolean mouseSource(', 'private static boolean isMouse(',
             'static boolean isMouseNavigation(', 'static boolean wantsCapture('))
         pad_methods = '\n'.join(extract(pad, x) for x in (
-            'private static boolean systemKeys(', 'static boolean hasPadControls(', 'static boolean isGamepad(',
+            'static boolean systemKeys(', 'static boolean hasPadControls(', 'static boolean isGamepad(',
+            'private static boolean realController(', 'void lookAcceleration(', 'long openerDownTime(',
             'private static boolean padDirection(', 'private void submitConnected()',
             'private static int button(', 'private static float raw(', 'private static int stick(',
             'boolean key(', 'boolean motion(', 'private void submit()', 'void release(', 'void focus('))
+        pad_methods += '\n' + extract(pad, 'private final Runnable dropVirtual') + ';'
         dispatch = extract(activity, '@Override public boolean dispatchGenericMotionEvent(').replace('android.view.', '')
         program = r'''
 import java.util.*;
@@ -46,6 +48,7 @@ class InputDevice {
     Object getMotionRange(int axis,int source){return axes && (standard || (axis!=11&&axis!=14)) ? this:null;}
 }
 class InputEvent {
+    int getDeviceId(){return device==null||device.isVirtual()?-1:4;}
     int source;InputDevice device;
     int getSource(){return source;}InputDevice getDevice(){return device;}
     boolean isFromSource(int type){return (source&type)==type;}
@@ -67,11 +70,17 @@ class KeyEvent extends InputEvent {
         KEYCODE_BUTTON_X=99,KEYCODE_BUTTON_Y=100,KEYCODE_BUTTON_L2=104,KEYCODE_BUTTON_R2=105,
         KEYCODE_BACK=4,KEYCODE_FORWARD=125,KEYCODE_Q=45,KEYCODE_A=29,KEYCODE_Z=54;
     int key,action,flags,repeat,scan; int getScanCode(){return scan;}
+    long getDownTime(){return 1234L;}
     static boolean isGamepadButton(int code){return code>=96 && code<=110;}
     KeyEvent(int source,InputDevice device,int key,int action){this.source=source;this.device=device;this.key=key;this.action=action;}
     int getKeyCode(){return key;}int getAction(){return action;}int getFlags(){return flags;}int getRepeatCount(){return repeat;}
 }
-class Handler {void postDelayed(Runnable r,long ms){} void post(Runnable r){r.run();}}
+class Handler {
+    Runnable pending;
+    void postDelayed(Runnable r,long ms){pending=r;}
+    void post(Runnable r){r.run();}
+    void removeCallbacks(Runnable r){if(pending==r)pending=null;}
+}
 class KeyboardBindings { /* KEYBOARD */ }
 class GameActivity {
     static int[] state;static int submissions;
@@ -91,7 +100,8 @@ class GamepadInput {
     Handler handler=new Handler();Runnable rumblePoll=()->{};
     int arrivals;Runnable connectionChanged=()->++arrivals;
     int keys,hat;float leftX,leftY,rightX,rightY,leftTrigger,rightTrigger,keyLeftTrigger,keyRightTrigger;
-    boolean present,playStation,rumblePolling,focused=true;
+    boolean present,playStation,rumblePolling,focused=true,lookAcceleration,virtualActive;
+    long openerDownTime;
     void note(InputEvent e){}void rumble(int motors){}static boolean attached(){return true;}
     /* PAD */
 }
@@ -109,6 +119,12 @@ public class RoutingCheck extends Base {
             e.axes[17]=.25f;e.axes[23]=.75f;e.axes[18]=.5f;e.axes[22]=1;e.axes[15]=-1;e.axes[16]=1;
             assert r.dispatchGenericMotionEvent(e)&&r.mouse.events==0;
             state(1,6,191,255,16384,32767,-32767,-8192);
+            r.gamepad.lookAcceleration(true);
+            state(1,6,191,255,16384,32767,-32767,-20479);
+            e.axes[11]=.1f;e.axes[14]=0;
+            assert r.dispatchGenericMotionEvent(e);
+            state(1,6,191,255,16384,32767,3277,0);
+            r.gamepad.lookAcceleration(false);
             e.axes=new float[30];e.axes[0]=Float.NaN;e.axes[1]=Float.POSITIVE_INFINITY;
             assert r.dispatchGenericMotionEvent(e);state(1,0,0,0,0,0,0,0);
             d.standard=false;e.axes[12]=1;e.axes[13]=-1;
@@ -167,10 +183,11 @@ public class RoutingCheck extends Base {
         assert !pad.key(mislabeled) && KeyboardBindings.mislabeledVk(mislabeled)=='W';
         // A button-only BT pad can deliver its actual face buttons through a KEYBOARD source.
         assert pad.key(new KeyEvent(0x101,confusing,96,0)) && pad.arrivals==1;
+        assert pad.openerDownTime()==1234;
         assert pad.key(new KeyEvent(0x101,confusing,96,1)) && pad.arrivals==1;
         confusing.keyboard=0;confusing.buttons=false;assert !GamepadInput.isGamepad(confusing);
         confusing.buttons=true;assert GamepadInput.isGamepad(confusing);
-        for(String n:new String[]{"gpio-keys","uinput-fpc-key","uinput-goodix-key","goodix-fingerprint"}) {
+        for(String n:new String[]{"gpio-keys","gpio_keys","uinput-fpc-key","uinput-goodix-key","goodix-fingerprint"}) {
             confusing.name=n;assert !GamepadInput.isGamepad(confusing);
             assert !pad.key(new KeyEvent(InputDevice.SOURCE_GAMEPAD,confusing,96,0));
         }
@@ -180,6 +197,14 @@ public class RoutingCheck extends Base {
         GamepadInput mergedPad=new GamepadInput();MotionEvent neutral=new MotionEvent(InputDevice.SOURCE_JOYSTICK,merged);
         assert mergedPad.motion(neutral)&&!mergedPad.present;
         neutral.axes[0]=.7f;assert mergedPad.motion(neutral)&&mergedPad.present;
+        InputDevice virtual=new InputDevice(InputDevice.SOURCE_GAMEPAD);virtual.virtual=true;
+        GamepadInput simulated=new GamepadInput();
+        assert simulated.key(new KeyEvent(virtual.sources,virtual,96,0))&&!simulated.present;
+        state(1,4096,0,0,0,0,0,0);
+        assert simulated.key(new KeyEvent(virtual.sources,virtual,96,1))&&simulated.arrivals==0;
+        simulated.handler.pending.run();state(0,0,0,0,0,0,0,0);
+        assert simulated.key(new KeyEvent(virtual.sources,virtual,96,0));simulated.focus(false);
+        state(0,0,0,0,0,0,0,0);
         System.out.println("PASS actual source classifiers/Activity routing and pad axes, aliases, hat, buttons, focus/disconnect; composite pad events bypass mouse");
     }
 }
@@ -188,5 +213,7 @@ public class RoutingCheck extends Base {
         with tempfile.TemporaryDirectory(prefix='bioshock-pad-mouse-') as temporary:
             source = Path(temporary) / 'RoutingCheck.java'
             source.write_text(program, encoding='utf-8')
-            subprocess.run([java / 'javac.exe', '--release', '8', '-d', temporary, source], check=True)
+            touch = test_touch_controls.touch_input_source(temporary)
+            touch.write_text(touch.read_text(encoding="utf-8").replace("package org.bioshock.port;", ""), encoding="utf-8")
+            subprocess.run([java / 'javac.exe', '--release', '8', '-d', temporary, source, touch], check=True)
             subprocess.run([java / 'java.exe', '-ea', '-cp', temporary, 'RoutingCheck'], check=True)

@@ -2,6 +2,8 @@
   "schema": 1,
   "app": {
     "performanceHud": true,
+    "originalApplicationId": "org.bioshock.port",
+    "downloadArchivePrefix": "BioShock-game-data",
     "label": "BioShock",
     "title": "BioShock",
     "subtitle": {
@@ -213,14 +215,15 @@
        "hint": {"en": "Saves, settings and the current log stay. The game rebuilds these files on the next start; the first start after deleting them can stutter while shaders are compiled again.",
                 "ru": "Сохранения, настройки и текущий журнал остаются. Игра пересоздаёт эти файлы при следующем запуске; первый запуск после удаления может подтормаживать, пока шейдеры компилируются заново."},
        "globs": ["userdata/ShaderCache/", "userdata/ShaderCache-mobile-v3/", "userdata/r10-pipeline-cache-*.bin",
+                 "userdata/r10-learned.bin", "userdata/r10-bs1-es-recipes-v1-*.raw",
                  "userdata/r10-shader-miss-*.dxbc", "userdata/r10-requests/", "userdata/bink-voice/",
                  "userdata/bioshock.1.log", "userdata/bioshock.2.log", "userdata/Temp/"]}
     ]
   },
   "hints": {
     "gameFiles": {
-      "en": "Select the installed BioShock 1.1 folder containing Builds and Content. A ZIP is verified and unpacked, or a ZIP whose files are stored without compression can be played directly. Userdata follows the selected folder.",
-      "ru": "Выберите папку установленной BioShock 1.1 с Builds и Content. ZIP будет проверен и распакован; ZIP с файлами без сжатия можно использовать напрямую. Профиль и сохранения находятся в выбранной папке."
+      "en": "Choose a BioShock 1.1 folder with Builds and Content or a ZIP of that folder. The launcher lists BioShock-game-data*.zip files in Downloads. A ZIP stored without compression can be played directly. Saves stay with the selected game data.",
+      "ru": "Выберите папку BioShock 1.1 с Builds и Content или её ZIP. Лаунчер ищет BioShock-game-data*.zip в папке «Загрузки». Из ZIP без сжатия можно играть без распаковки. Сохранения остаются рядом с выбранными данными игры."
     },
     "options": {
       "en": "HDR and touch controls are available in the game's Additional settings. Language files are installed separately in the game folder.",
@@ -228,6 +231,32 @@
     }
   },
   "options": [
+    {
+      "key": "shader_preload",
+      "type": "bool",
+      "default": "1",
+      "title": {
+        "en": "Prepare shaders before play",
+        "ru": "Прогрев шейдеров при запуске"
+      },
+      "hint": {
+        "en": "Give priority shaders about six extra seconds before the first frame to reduce interruptions during play. The rest compile in the background. Applies on the next launch.",
+        "ru": "Игра выделит до шести дополнительных секунд на подготовку частых шейдеров, чтобы уменьшить рывки при игре. Остальные подготовятся в фоне. Действует со следующего запуска."
+      }
+    },
+    {
+      "key": "potato",
+      "type": "bool",
+      "default": "0",
+      "title": {
+        "en": "Low graphics preset",
+        "ru": "Облегчённая графика"
+      },
+      "hint": {
+        "en": "Start with the lowest scene resolution (about 50%) and FSR off. The HUD stays sharp. Changes to these two settings last until you quit. Turn this off to use your saved settings on the next launch.",
+        "ru": "Запуск с минимальным разрешением сцены (около 50%) и без FSR. Чёткость интерфейса сохраняется. Изменения этих двух параметров действуют до выхода из игры. Отключите режим, чтобы при следующем запуске вернуть свои настройки."
+      }
+    },
     {
       "key": "mesa_gralloc_linear",
       "type": "bool",

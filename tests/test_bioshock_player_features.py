@@ -1,4 +1,5 @@
-"""Language selection, optional Russian files, water volume, and picker commit semantics."""
+"""Language selection, graphics presets, water volume, and picker commit semantics."""
+import json
 import os
 from pathlib import Path
 import shutil
@@ -6,9 +7,11 @@ import subprocess
 import tempfile
 import unittest
 
+from tests.java_profile import profile_sources
 from tests.test_touch_controls import TouchControlsTest
 
 ROOT = Path(__file__).resolve().parents[1]
+JAVA = ROOT / "android/app/src/org/bioshock/port"
 
 
 class PlayerFeaturesTest(unittest.TestCase):
@@ -54,15 +57,65 @@ public class LanguageCheck {
     }
 }
 '''
-        self.run_java("LanguageCheck", program, [ROOT / "android/app/src/org/bioshock/port" / f
-                      for f in ("NativeProfile.java", "GameLanguage.java")])
+        self.run_java("LanguageCheck", program, [JAVA / "GameLanguage.java"], profile=True)
 
-    def run_java(self, name, source, extra=()):
+    def test_low_graphics_is_optional_and_session_only(self):
+        spec = json.loads((ROOT / "android/port.json").read_text(encoding="utf-8"))
+        self.assertEqual(spec["app"]["originalApplicationId"], "org.bioshock.port")
+        self.assertEqual(spec["app"]["downloadArchivePrefix"], "BioShock-game-data")
+        preload = next(option for option in spec["options"] if option["key"] == "shader_preload")
+        self.assertEqual((preload["type"], preload["default"]), ("bool", "1"))
+        preset = next(option for option in spec["options"] if option["key"] == "potato")
+        self.assertEqual((preset["type"], preset["default"]), ("bool", "0"))
+        activity = (JAVA / "GameActivity.java").read_text(encoding="utf-8")
+        self.assertIn('if ("1".equals(Launch.option(this, "potato")))', activity)
+        self.assertLess(activity.index("portPreferences.useLowGraphics()"), activity.index("error = nativeStart("))
+        program = r'''
+package org.bioshock.port;
+import java.io.File;
+public class PresetCheck {
+    public static void main(String[] args) throws Exception {
+        File game = new File(args[0], "userdata");
+        PortPreferences original = new PortPreferences(game);
+        original.put("renderScale", 81);
+        original.put("upscaler", 1);
+        original.save();
+        PortPreferences running = new PortPreferences(game);
+        running.useLowGraphics();
+        assert running.getInt("renderScale", 100) == 50 && running.getInt("upscaler", 1) == 0;
+        running.put("renderScale", 67);
+        running.put("UPSCALER", 1);
+        running.put("touchSensitivity", 0.31f);
+        running.save();
+        assert running.getInt("renderscale", 100) == 67 && running.getInt("upscaler", 0) == 1;
+        PortPreferences normal = new PortPreferences(game);
+        assert normal.getInt("renderScale", 100) == 81 && normal.getInt("upscaler", 0) == 1;
+        assert normal.getFloat("touchSensitivity", 0) == 0.31f;
+        normal.put("keep", "external edit");
+        normal.put("renderScale", 93);
+        normal.save();
+        assert running.reloadIfChanged() && running.getString("keep", "").equals("external edit");
+        assert running.getInt("renderScale", 100) == 67;
+        assert new PortPreferences(game).getInt("renderScale", 100) == 93;
+        File fresh = new File(args[0], "empty");
+        PortPreferences temporary = new PortPreferences(fresh);
+        temporary.useLowGraphics();
+        temporary.put("upscaler", 1);
+        temporary.save();
+        assert !fresh.exists() : "Enabling a preset alone must not write a profile";
+    }
+}
+'''
+        self.run_java("PresetCheck", program, [JAVA / "PortPreferences.java"], profile=True)
+
+    def run_java(self, name, source, extra=(), profile=False):
         java = Path(os.environ.get("JAVA_HOME", "C:/Portable/jdk-24.0.1")) / "bin"
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)
             path = folder / (name + ".java")
             path.write_text(source, encoding="utf-8")
+            if profile:
+                extra = [*profile_sources(folder), *extra]
             subprocess.run([java / "javac.exe", "--release", "8", "-encoding", "UTF-8", "-d", folder, *extra, path], check=True)
             subprocess.run([java / "java.exe", "-ea", "-cp", folder, "org.bioshock.port." + name, temporary], check=True)
 

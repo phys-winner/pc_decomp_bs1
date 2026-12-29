@@ -8,6 +8,7 @@ import sys
 
 import pefile
 
+from add_lifted_functions import emit_supplemental
 from lift_game import collect_functions, emit_dispatch, emit_functions
 from pe_rebase import rebase_image
 
@@ -38,6 +39,23 @@ def module_jump_tables(spec):
             raise ValueError(f"Duplicate declared jump table {address:#x}")
         tables[address] = (row["first_index"], row["count"])
     return tables
+
+
+def supplemental_entries(spec, image_hash, excluded):
+    path = ROOT / "config" / f'{spec["name"]}.supplemental.json'
+    if spec["name"] != "bioshock" and not path.exists():
+        return []
+    document = json.loads(path.read_text(encoding="utf-8"))
+    if (document.get("schema_version") != 1 or document.get("module") != spec["file"]
+            or document.get("original_sha256") != spec["sha256"]
+            or document.get("image_sha256") != image_hash):
+        raise ValueError(f"Supplemental catalog does not match the pinned image: {path}")
+    entries = [int(value, 0) for value in document["entries"]]
+    if not entries or entries != sorted(set(entries)):
+        raise ValueError(f"Expected sorted, unique supplemental entries: {path}")
+    if excluded.intersection(entries):
+        raise ValueError(f"Supplemental and data catalogs overlap: {path}")
+    return entries
 
 
 def metadata_roots(pe):
@@ -179,7 +197,10 @@ def main():
                 raise ValueError(f"IDA catalog does not match the prepared image: {spec['file']}")
             if excluded & {row["address"] for row in rows}:
                 raise ValueError(f"IDA function and data catalogs overlap: {spec['file']}")
-        roots = (metadata_roots(pe) - excluded) | {int(address, 0) for address in previous.get("supplemental_entries", [])}
+        # Supplemental entries are separate translation units in the PGO build.
+        # Adding them to the call graph would shift all later primary chunks.
+        supplemental = supplemental_entries(spec, image_hash, excluded)
+        roots = metadata_roots(pe) - excluded
         print(f'{spec["name"]}: {len(roots)} metadata roots, {len(rows)} catalog entries, '
               f'{len(excluded)} data entries', flush=True)
         # BioShock.exe has no .reloc. Its data sections still contain vtables and
@@ -220,14 +241,16 @@ def main():
             rejected_entries=rejected,
             dispatch_entries=[hex(address) for address in sorted(functions)],
         )
-        supplemental = previous.get("supplemental_entries", [])
         if supplemental:
-            report["supplemental_generation"] = previous.get("supplemental_generation", 0)
-            report["supplemental_headers"] = previous.get("supplemental_headers", [])
-            report["supplemental_entries"] = supplemental
-            report["dispatch_entries"] = sorted(set(report["dispatch_entries"]) | set(supplemental))
-            report["sources"].extend(name for name in previous.get("sources", []) if name.startswith("supplemental_"))
-        report["functions"] = len(report["dispatch_entries"])
+            if functions.keys() & set(supplemental):
+                raise ValueError(f"Primary and supplemental functions overlap: {spec['file']}")
+            emit_supplemental(directory, report, supplemental, imports, decoder, excluded)
+        # Preserve manual CLI additions for this image, regenerating only entries
+        # not already represented by the new primary and pinned batches.
+        if (previous.get("supplemental_entries") and previous.get("module") == spec["file"]
+                and previous.get("original_sha256") == spec["sha256"] and previous.get("image_sha256") == image_hash):
+            extra = [int(value, 0) for value in previous["supplemental_entries"]]
+            emit_supplemental(directory, report, extra, imports, decoder, excluded)
         write_json(report_path, report)
         pe.close()
     merge_dispatch(specs)

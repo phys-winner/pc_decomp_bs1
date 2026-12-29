@@ -21,13 +21,15 @@ from lift_game import CheckedLifter
 class X87StackOracleTest(unittest.TestCase):
     def compile_and_run(self, lifted, declarations, loop):
         header = (ROOT / "android/runtime/recomp_types.h").read_text(encoding="utf-8")
-        push = touch_checks.TouchControlsTest._method(header, "static inline void fp_push_impl(")
-        pop = touch_checks.TouchControlsTest._method(header, "static inline double fp_pop_impl(")
+        # This fixture compares numeric results against Unicorn; the full
+        # production tag/status/window helpers have native coverage in test_lift32_math.py.
+        push = touch_checks.TouchControlsTest._method(header, "static inline void fp_push_local_impl(")
+        pop = touch_checks.TouchControlsTest._method(header, "static inline double fp_pop_local_impl(")
         with tempfile.TemporaryDirectory(prefix="bioshock-x87-oracle-", dir=ROOT / "build") as temporary:
             out = Path(temporary)
             source = out / "check.c"
             source.write_text("#include <assert.h>\n#include <math.h>\n#include <stdio.h>\n#include <stdint.h>\nint64_t g_st_i64[8];\n" + push + pop +
-                "\n#define fp_push(v) fp_push_impl(_st,&_fp_top,(v))\n#define fp_pop() fp_pop_impl(_st,&_fp_top)\nint main(void){\n" + declarations + "\n" + loop + "\nreturn 0;}\n")
+                "\n#define fp_push(v) fp_push_local_impl(_st,g_st_i64,&_fp_top,(v))\n#define fp_pop() fp_pop_local_impl(_st,g_st_i64,&_fp_top)\nint main(void){\n" + declarations + "\n" + loop + "\nreturn 0;}\n")
             env, linker = environment("x64")
             commands = ([str(CLANG), "/nologo", "/O2", "/std:c11", "/clang:--target=x86_64-pc-windows-msvc",
                          "/c", str(source), "/Fo" + str(out / "check.obj")],

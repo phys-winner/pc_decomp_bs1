@@ -63,6 +63,18 @@ final class InventoryBar {
             if (items[word(row, index) + 1] == itemClass) return index;
         return -1;
     }
+    /** Relative to the snapshot captured at the first swipe, even if a game tick has already equipped another item. */
+    Selection relativeSelection(int row, int steps) {
+        int n = count(row);
+        if (n == 0) return null;
+        int start = indexOfClass(row, currentClass(row));
+        if (start < 0) {
+            if (steps == 0) return null;
+            start = steps > 0 ? -1 : 0;
+        }
+        int at = word(row, Math.floorMod(start + steps, n));
+        return new Selection(row, items[at], items[at + 1]);
+    }
     float[] tab() { return tab; }
     float cellSize() { return size; }
     float rowWidth(int row) { return Math.min(right - left, count(row) * size); }

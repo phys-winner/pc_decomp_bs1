@@ -33,7 +33,7 @@ final class PhysicalMouse {
         view.setOnCapturedPointerListener((target, event) -> motion(event, true));
     }
 
-    private static boolean mouseSource(int source) {
+    static boolean mouseSource(int source) {
         return (source & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE ||
             (source & InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE ||
             (source & InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD;

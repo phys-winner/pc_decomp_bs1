@@ -38,8 +38,13 @@ typedef int EGLint; typedef unsigned EGLBoolean;
 #define EGL_BAD_SURFACE 0x300D
 #define EGL_BAD_NATIVE_WINDOW 0x300B
 #define EGL_CONTEXT_LOST 0x300E
+#define EGL_SWAP_BEHAVIOR 0x3093
+#define EGL_BUFFER_PRESERVED 0x3094
+#define EGL_BUFFER_DESTROYED 0x3095
 #define GL_TRUE 1
 #define GL_DRAW_FRAMEBUFFER 0x8CA9
+#define GL_FRAMEBUFFER 0x8D40
+#define GL_COLOR 0x1800
 #define GL_SCISSOR_TEST 0x0C11
 #define GL_DEPTH_TEST 0x0B71
 #define GL_STENCIL_TEST 0x0B90
@@ -61,7 +66,7 @@ static void void_fatal(const char *fmt, ...) { (void)fmt; ++fatals; }
 /* EGL model of one game thread: a context is current on it with one surface, or nothing is. */
 static int ctx_storage, pbuffer_storage, window_storage[64], next_window;
 static EGLContext current_context; static EGLSurface current_surface; static EGLint egl_error = EGL_SUCCESS;
-static unsigned swaps, swap_failures, destroyed, presented;
+static unsigned swaps, swap_failures, destroyed, presented, behavior_queries;
 static int fail_next_swap; static EGLint swap_error = EGL_BAD_SURFACE;
 static EGLBoolean eglMakeCurrent(EGLDisplay d, EGLSurface draw, EGLSurface read, EGLContext c)
 { (void)d; (void)read; current_context = c; current_surface = c ? draw : EGL_NO_SURFACE; return 1; }
@@ -72,7 +77,12 @@ static EGLSurface eglCreateWindowSurface(EGLDisplay d, EGLConfig c, EGLNativeWin
 { (void)d; (void)c; (void)w; (void)a; ++new_surfaces; return &window_storage[next_window++ & 63]; }
 static EGLBoolean eglSwapInterval(EGLDisplay d, EGLint i) { (void)d; (void)i; return 1; }
 static EGLBoolean eglQuerySurface(EGLDisplay d, EGLSurface s, EGLint a, EGLint *v)
-{ (void)d; (void)s; *v = a == EGL_WIDTH ? 2400 : 1080; return 1; }
+{
+    (void)d; (void)s;
+    if (a == EGL_SWAP_BEHAVIOR) { ++behavior_queries; *v = EGL_BUFFER_DESTROYED; }
+    else *v = a == EGL_WIDTH ? 2400 : 1080;
+    return 1;
+}
 static EGLBoolean eglSwapBuffers(EGLDisplay d, EGLSurface s)
 {
     (void)d;
@@ -82,6 +92,7 @@ static EGLBoolean eglSwapBuffers(EGLDisplay d, EGLSurface s)
     ++swaps; return 1;
 }
 static void glBindFramebuffer(GLenum t, GLuint f) { (void)t; (void)f; }
+static void glInvalidateFramebuffer(GLenum t, GLint n, const GLenum *a) { assert(0 && "discard disabled"); }
 static void glDisable(GLenum c) { (void)c; }
 static void glDisablei(GLenum c, GLuint i) { (void)c; (void)i; }
 static void glColorMaski(GLuint i, GLboolean r, GLboolean g, GLboolean b, GLboolean a) { (void)i; (void)r; (void)g; (void)b; (void)a; }
@@ -107,6 +118,10 @@ static void void_blocking_end(void) {}
 static void void_machine_lend_begin(void) {}
 static void void_machine_lend_end(void) {}
 static int r10_swap_interval(void) { return 1; }
+static int r10_env_int(const char *name, int fallback, int lo, int hi) { return fallback; }
+static uint64_t gl_journal_flush_at;
+static int gl_journal_dirty, journal_flushes;
+static void r10_gles_journal_pause(void) { ++journal_flushes; gl_journal_dirty = 0; }
 
 typedef struct { struct { uint32_t wait_us; } stats; uint64_t frame; struct { uint32_t dirty; } st; } r10_device;
 typedef struct { struct { uint32_t width, height; } desc; void *be; } r10_resource;
@@ -158,11 +173,14 @@ int main(void)
     printf("swaps=%u failures=%u surfaces=%u logs=%u\n", swaps, swap_failures, new_surfaces, logs);
     assert(swap_failures == 0 && "the swap after the limiter sleep must have the context current (EGL_BAD_SURFACE)");
     assert(swaps == 121 && new_surfaces == 1 && destroyed == 0 && "a lost swap recreated the window surface");
-    assert(fatals == 0 && logs == 1);
+    assert(fatals == 0 && logs == 2 && behavior_queries == 1);
     /* Android replaces the window: exactly one new surface, and swaps continue. */
     ++window_serial;
+    gl_journal_dirty = 1;
+    clock_ns += 5000000000ull;
     for (int frame = 0; frame < 10; ++frame) assert(gles_present(&device, &back, 1) == 0);
     assert(swaps == 131 && swap_failures == 0 && new_surfaces == 2 && destroyed == 1);
+    assert(behavior_queries == 2 && journal_flushes == 1);
     assert(presented == 131);
     fail_next_swap = 1;
     gles_present(&device, &back, 1);
@@ -311,7 +329,9 @@ int main(void)
     def test_precompiled_programs_load_before_cold_links(self):
         source = (ROOT / "android/render10/r10_gles.c").read_text(encoding="utf-8")
         start = source.index("static struct warm_program {")
-        declarations = source[start:source.index("static void release_warm_programs", start)]
+        declarations = source[start:source.index("static FILE *gl_journal_file;", start)]
+        declarations += "\n".join(function(source, name) for name in (
+            "static unsigned gl_pair_hash(", "static int gl_pair_insert(", "static int gl_pair_valid("))
         # The background worker's state (2026-11-25); its thread body is replaced by the model below.
         worker_start = source.index("static struct {\n    r10_warm_pair *pairs;")
         declarations += source[worker_start:source.index("static void *gl_warm_worker(void *arg)", worker_start)]
@@ -336,12 +356,26 @@ typedef struct { const unsigned char *pairs; unsigned pair_count; } r10_warmup;
 typedef struct { int unused; } r10_lib_shader;
 static const r10_warm_pair pairs[] = {{1, 0}, {2, 0}, {3, 0}};
 static const r10_lib_shader shader;
-static uint64_t clock_ns;
+static uint64_t clock_ns, pause_state;
+static int preload_option, preload, link_count, pause_on_link;
+static char linked[4];
+static uint64_t void_audio_pause_state(void) { return pause_state; }
+static void void_machine_lend_begin(void) {}
+static void void_machine_lend_end(void) {}
+static void gl_journal_open(void) {}
 static const char program_cache_dir[] = "ShaderCache";
 enum { R10_WARM_MAX=4, R10_DEBUG_RECORD_WARMUP=1, R10_DEBUG_NO_WARMUP=2 };
 #define R10_LOG(...) ((void)0)
 static uint64_t r10_now_ns(void) { return clock_ns; }
-static int r10_env_int(const char *name, int fallback, int lo, int hi) { return fallback; }
+static int r10_env_int(const char *name, int fallback, int lo, int hi)
+{
+    if (!strcmp(name, "BIOSHOCK_R10_DEBUG")) return fallback;
+    if (!strcmp(name, "PORT_OPTION_SHADER_PRELOAD"))
+        return preload_option < 0 ? fallback : preload_option;
+    assert(!strcmp(name, "BIOSHOCK_R10_PRELOAD"));
+    preload = fallback;
+    return preload;
+}
 static int r10_shaderlib_warmup(r10_warmup *seed)
 {
     *seed = (r10_warmup){(const unsigned char *)pairs, sizeof pairs / sizeof *pairs};
@@ -362,19 +396,26 @@ static GLuint warm_shader(const r10_lib_shader *lib, GLuint *stages, int clip, u
 { assert(clip); ++*compiled; return (stages[clip] = 20); }
 static GLuint link_program(GLuint vs, GLuint ps, const char *what, const char *cache)
 {
-    assert(*cache == '1' && vs == 20 && ps == 12);
-    clock_ns += 4000000000ull;
-    return 11;
+    assert(*cache != '3' && vs == 20 && ps == 12 && link_count < 4);
+    linked[link_count++] = *cache;
+    clock_ns += preload ? 3000000000ull : 4000000000ull;
+    if (pause_on_link) pause_state = 1;
+    return 10 + (*cache - '0');
 }
-static void save_program_binary(GLuint id, const char *path) { assert(id == 11 && *path == '1'); }
+static void save_program_binary(GLuint id, const char *path) { assert(id == 10 + (*path - '0')); }
 static void glDeleteShader(GLuint id) { assert(id == 20); }
 @WARMUP@
 int main(void)
 {
-    /* Default: the startup pass loads saved binaries only; the cold pairs go to the background worker. */
+    /* Explicitly disabled: load binaries only and leave cold pairs to the background worker. */
+    uint32_t done, total;
+    preload_option = 0;
+    _putenv("BIOSHOCK_R10_WARM_THREADS=1");
     warm_programs();
     assert(warmed_count == 1 && warmed[0].id == 33);
+    assert(!link_count);
     assert(workers_started == 1 && gl_warm.count == 3 && gl_warm.pairs[0].vs == 1 && warmup_released == 1);
+    assert(gles_warm_progress(&done, &total) && total == 3);
     /* BIOSHOCK_R10_WARM_THREADS=0 (QA): the old startup links after the binaries. */
     warmed_count = 0;
     free(gl_warm.pairs);
@@ -383,6 +424,39 @@ int main(void)
     warm_programs();
     assert(warmed_count == 2 && warmed[0].id == 33 && warmed[1].id == 11);
     assert(workers_started == 1 && warmup_released == 2);
+    assert(link_count == 1 && linked[0] == '1' && clock_ns == 4000000000ull);
+    assert(!gles_warm_progress(&done, &total));
+    /* A learned pair comes first. The next one is also in the seed and must be linked once.
+     * Each link takes 3 s, so no third cold link may start at the 6 s deadline. */
+    _putenv("BIOSHOCK_R10_WARM_THREADS=1");
+    preload_option = -1; /* No launcher value: link priority pairs by default. */
+    gl_journal[0] = (r10_warm_pair){4, 0};
+    gl_journal[1] = (r10_warm_pair){1, 0};
+    gl_journal_count = 2;
+    warmed_count = link_count = clock_ns = 0;
+    warm_programs();
+    assert(workers_started == 2 && warmup_released == 3 && gl_warm.count == 4);
+    assert(gl_warm.pairs[0].vs == 4 && gl_warm.pairs[1].vs == 1);
+    assert(gl_warm.pairs[2].vs == 2 && gl_warm.pairs[3].vs == 3);
+    assert(warmed_count == 3 && warmed[0].id == 33 && warmed[1].id == 14 && warmed[2].id == 11);
+    assert(link_count == 2 && linked[0] == '4' && linked[1] == '1' && clock_ns == 6000000000ull);
+    assert(gles_warm_progress(&done, &total) && done == 2 && total == 4);
+    free(gl_warm.pairs);
+    /* A pause inside the GL driver finishes this pair but defers the next one. */
+    gl_warm.pairs = NULL;
+    preload_option = 1;
+    pause_on_link = 1;
+    warmed_count = link_count = clock_ns = 0;
+    warm_programs();
+    assert(pause_state && link_count == 1 && linked[0] == '4' && clock_ns == 3000000000ull);
+    assert(warmed_count == 2 && warmed[0].id == 33 && warmed[1].id == 14);
+    assert(gles_warm_progress(&done, &total) && done == 1 && total == 4);
+    free(gl_warm.pairs);
+    gl_warm.pairs = NULL;
+    warmed_count = link_count = clock_ns = 0;
+    warm_programs();
+    assert(!warmed_count && !link_count && !clock_ns);
+    free(gl_warm.pairs);
     puts("PASS GLES binary warmup precedes cold links");
     return 0;
 }
@@ -445,6 +519,8 @@ int main(void)
         # The harness models the sleep in r10_pace_frame; the swap must follow it.
         self.assertLess(present.index("r10_pace_frame();"), present.index("eglSwapBuffers("))
         production = "\n".join([
+            source[source.index("static int window_swap_queried,"):source.index("static uint64_t cleartime_now_ns(")],
+            function(source, "static void gl_current_preserve_bindings(void)"),
             function(source, "static void gl_current(void)"),
             function(source, "void d3d_gl_thread_release(void)"),
             function(source, "static int follow_window(void)"),

@@ -96,6 +96,8 @@ int main(void) {
     fs("PortSettings","touchFireLook=0");assert(backend_calls==52 && !strcmp(last_key,"touchFireLook") && !strcmp(last_value,"0"));
 
     fs("PortSettings","padAimAssist=0");assert(backend_calls==53 && !strcmp(last_key,"padAimAssist") && !strcmp(last_value,"0"));
+    fs("PortSettings","refreshMovement");assert(backend_calls==60 && !strcmp(last_key,"touchDiary"));
+    fs("PortSettings","touchSwipeSwitch=1");assert(backend_calls==61 && !strcmp(last_key,"touchSwipeSwitch") && !strcmp(last_value,"1"));
 
     void_regs expected;memset(&expected,0x36,sizeof expected);memcpy(&live,&expected,sizeof live);
     double saved[RECOMP_X87_SLOTS];int64_t integers[RECOMP_X87_SLOTS];

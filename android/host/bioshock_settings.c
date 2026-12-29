@@ -31,10 +31,11 @@ static const char *setting_keys[] = {
     "anisotropy", "playerFov", "weaponFov", "physicsRate", "fixScrounger", "cutsceneFps", "mouseRaw",
     "touchScheme", "iosUiScale", "haptic", "hapticStrength", "touchAimAssist", "padAimAssist", "touchWeaponBar", "renderResolutions",
     "cheats", "ammoSwitchButton", "reloadAmmoLongPress", "weaponSwitch", "reloadDoubleTap", "reloadRadial", "touchStickDeadZone", "touchStickVisibility", "touchStaticStick",
+    "padLookAcceleration", "touchSwipeSwitch", "touchContextUse", "touchDiary",
     "resetLayout", "editLayout"
 };
 /* The movement page fetches its options together when opened. */
-enum { MOVEMENT_SETTINGS = 3, SETTINGS_COMMANDS = 2, SETTING_RESULT_CAPACITY = 4096 };
+enum { MOVEMENT_SETTINGS = 7, SETTINGS_COMMANDS = 2, SETTING_RESULT_CAPACITY = 4096 };
 
 static int setting_key(const char *key)
 {

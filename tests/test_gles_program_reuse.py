@@ -44,6 +44,10 @@ static void quiet_log(const char *format,...) { (void)format; }
 @DECLARATIONS@
 static GLuint null_fragment[2]={1,2};
 static int record_warm_programs;
+typedef struct { uint64_t vs, ps; } r10_warm_pair;
+static r10_warm_pair recorded;
+static unsigned records;
+static void gl_journal_record(r10_warm_pair pair) { recorded=pair;++records; }
 static GLuint take_warm_program(uint64_t vs,uint64_t ps) { (void)vs;(void)ps;return 0; }
 static const char *program_cache_path(char *path,uint64_t vs,uint64_t ps) { (void)path;(void)vs;(void)ps;return NULL; }
 static GLuint load_program_binary(const char *path) { (void)path;++binaries;return 0; }
@@ -70,6 +74,8 @@ int main(int argc,char **argv) {
     assert(argc==2);_putenv_s("BIOSHOCK_R10_PIPE_REUSE",argv[1]);int enabled=atoi(argv[1]);report_program_reuse(300);
     r10_shader v,p;shader(&v,11);shader(&p,22);
     GLuint first=program_for(&v,&p)->id;assert(links==1&&compiles==2);
+    assert(records==1&&recorded.vs==11&&recorded.ps==22);
+    assert(program_for(&v,&p)->id==first&&records==1);
     destroy_pair(&v,&p);assert(!v.be&&!p.be);
     shader(&v,11);shader(&p,22);GLuint second=program_for(&v,&p)->id;
     assert(enabled ? second==first&&links==1&&compiles==2&&retired_program_hits==1 : second!=first&&links==2&&compiles==4);
@@ -81,6 +87,7 @@ int main(int argc,char **argv) {
     /* Hash order and depth-only programs cannot alias each other. */
     shader(&v,22);shader(&p,11);GLuint reverse=program_for(&v,&p)->id;destroy_pair(&v,&p);
     shader(&v,22);GLuint depth=program_for(&v,NULL)->id;assert(depth!=reverse);destroy_pair(&v,NULL);empty();
+    assert(recorded.vs==22&&!recorded.ps);
     /* Equivalent live objects share an executable; only its last active owner can retire it. */
     r10_shader v2,p2;shader(&v,33);shader(&p,44);shader(&v2,33);shader(&p2,44);
     first=program_for(&v,&p)->id;second=program_for(&v2,&p2)->id;
@@ -102,8 +109,11 @@ int main(int argc,char **argv) {
     else assert(!live[first]&&!live[other]);
     gles_shader_destroy(&device,&p);gles_shader_destroy(&device,&v2);gles_shader_destroy(&device,&p2);empty();
     /* A failed link is not cached and cannot poison the next shader-object generation. */
+    unsigned valid_records=records;
     shader(&v,55);shader(&p,66);failed_link=1;assert(!program_for(&v,&p)->id);destroy_pair(&v,&p);
+    assert(records==valid_records);
     shader(&v,55);shader(&p,66);assert(program_for(&v,&p)->id);destroy_pair(&v,&p);empty();
+    assert(records==valid_records+1&&recorded.vs==55&&recorded.ps==66);
     shader(&v,56);shader(&p,67);failed_link=1;assert(!program_for(&v,&p)->id);empty();destroy_pair(&v,&p);
     if(enabled) {
         GLuint ids[RETIRED_PROGRAM_MAX+1];

@@ -36,6 +36,7 @@ class CallsiteCacheTest(unittest.TestCase):
         probe, obj, binary = out / "probe.c", out / "probe.obj", out / "probe.exe"
         probe.write_text(source, encoding="utf-8")
         env, linker = environment("x64")
+        env.pop("BIOSHOCK_SITE_CACHE", None)
         for command in ([str(CLANG), "/nologo", "/O2", "/W4", "/WX", "/std:c11",
                          "/D_CRT_SECURE_NO_WARNINGS", "/clang:--target=x86_64-pc-windows-msvc",
                          "/c", str(probe), "/Fo" + str(obj)],
@@ -115,7 +116,31 @@ int main(void) {
         reregister(33,round+1);reregister(150+round,round+1);reregister(501,round+1);
         call(&mono,7);call(&two,11);call(&five,22);call(&six,33);call(&mega,150+round);call(&phases,501);
     }
-    assert(site_big_used && site_ext_used);
+    assert((mega.fills & SITE_SHARED) && (six.fills & SITE_SHARED) && site_ext_used);
+    assert(!((uintptr_t)site_exts & 63) && !((uintptr_t)site_targets & 63));
+    assert(sizeof site_targets == 128 * 1024);
+    /* Fill on one polymorphic site and read on another without resolving. */
+    call(&mega,700);
+    uint64_t shared_calls=slow_calls;
+    call(&six,700);
+    assert(slow_calls==shared_calls);
+    reregister(700,1);
+    call(&six,700);
+    assert(slow_calls==shared_calls+1);
+    /* A fifth VA in one four-way bucket only replaces its oldest entry. */
+    call(&mega,700);
+    uint32_t colliding[5], found=0;
+    for(uint32_t va=0x50000000u;found<5;++va) {
+        if(site_shared_line(va)!=site_shared_line(0x50000000u))continue;
+        colliding[found]=va;
+        void_dispatch_add(va,expected[found]);
+        assert(void_resolve_site(&six,va)==expected[found]);
+        ++found;
+    }
+    shared_calls=slow_calls;
+    for(uint32_t i=1;i<5;++i)assert(void_resolve_site(&mega,colliding[i])==expected[i]);
+    assert(slow_calls==shared_calls);
+    assert(void_resolve_site(&mega,colliding[0])==expected[0] && slow_calls==shared_calls+1);
     for(uint32_t s=0;s<70000;++s){call(&many[s],600+s%7);call(&many[s],610+s%5);}
     for(int pass=0;pass<3;++pass)
         for(uint32_t s=0;s<70000;++s)call(&many[s],(s+pass)&1 ? 600+s%7 : 610+s%5);

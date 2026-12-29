@@ -38,7 +38,8 @@ static void dead_push(int kind, uint64_t h, void *mem)
 
 int main(void)
 {
-    retained = calloc(2, sizeof *retained);
+    retained_capacity = 2;
+    retained = calloc(retained_capacity, sizeof *retained);
     warm_pipeline key = {0}, changed;
     r10_lib_shader vs = 1, ps = 2, different = 3;
     retained_add(&key, &vs, &ps);
@@ -50,6 +51,7 @@ int main(void)
     retained_add(&changed, &vs, &ps);
     retained_pipeline *second = retained_find(&changed, &vs, &ps);
     assert(second && second != first);
+    assert(!retained_add(&key, &vs, &different) && retained_count == 2);
 
     vk_program worker = {.layout=4, .set_layout=5};
     assert(retained_publish(first, 1, &worker) == 1 && !worker.layout && !worker.set_layout);

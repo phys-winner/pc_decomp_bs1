@@ -82,6 +82,8 @@ final class GameControls extends View implements SensorEventListener {
     private final ShaderProgress shaderProgress=new ShaderProgress();
     private final Rect safe=new Rect(),cutoutSafe=new Rect();
     private final InventoryBar inventoryBar=new InventoryBar();
+    private final InventoryBar swipeInventory=new InventoryBar();
+    private final TouchVisibility touchVisibility=new TouchVisibility();
     private int bottomGestureInset,stickVisibility=PortPreferences.STICK_TOUCHING;
     private boolean staticStick,showWeaponBar=true;
     private float[] classicStick;
@@ -103,6 +105,7 @@ final class GameControls extends View implements SensorEventListener {
     private boolean playing,editing,leftHanded,invertY,pausedByControl,focused,gyroListening,gyroActive;
     /** Player options: a separate More button (off by default), the health gauge as a control (on). */
     private boolean showMore,vitalsControl=true,touchEnabled=true,showUse=true,touchPrompts=true;
+    private boolean showDiary,contextUse,useVisible=true,swipeSwitch;
     /** 0 hides the overlay, 1 port layout, 2 iPhone, 3 iPad. touchEnabled false hides buttons and keeps touch input. */
     private int touchScheme=1;
     private float iosUiScale=1f,hapticStrength=1f;
@@ -337,6 +340,9 @@ final class GameControls extends View implements SensorEventListener {
             hapticStrength=clamp(p.getFloat("hapticStrength",1f),0f,1f);
             touchAimAssist=p.getBoolean("touchAimAssist",false);
             showUse=p.getBoolean("touchUse",true);
+            showDiary=p.getBoolean("touchDiary",false);
+            contextUse=p.getBoolean("touchContextUse",false);
+            swipeSwitch=p.getBoolean("touchSwipeSwitch",false);
             touchPrompts=p.getBoolean("touchPrompts",true);
             invertY=p.getBoolean("touchInvertY",false);
             gyroMode=Math.max(0,Math.min(4,p.getInt("touchGyro",0)));
@@ -612,6 +618,9 @@ final class GameControls extends View implements SensorEventListener {
         if((changedHands&(15<<IOS_WEAPON_SHIFT))!=0)invalidate();
         weaponSlots=(int)details;
         int flags=(int)(details>>>32);
+        boolean use=!contextUse||touchVisibility.showUse((flags&CONTEXT_VALID)!=0,
+            (flags&(CONTEXT_USE|CONTEXT_HACK))!=0,(input.held()&TouchInput.USE)!=0,SystemClock.uptimeMillis());
+        if(useVisible!=use){useVisible=use;layoutDirty=true;invalidate();}
         if((((vehicleFlags^flags)&(CONTEXT_CINEMATIC|CONTEXT_VITALS))!=0||(changedHands&HANDS_PLASMID)!=0)&&playing) {
             removeCallbacks(hintCheck);
             postDelayed(hintCheck,1500);
@@ -639,6 +648,7 @@ final class GameControls extends View implements SensorEventListener {
         case TouchLayout.JUMP:return TouchInput.JUMP;
         case TouchLayout.DUCK:return TouchInput.DUCK;
         case TouchLayout.USE:return TouchInput.USE;
+        case TouchLayout.DIARY:return TouchInput.LOG;
         case TouchLayout.WEAPON:return WEAPON;
         case TouchLayout.MORE:return MORE;
         case TouchLayout.PAUSE:return TouchInput.PAUSE;
@@ -666,6 +676,7 @@ final class GameControls extends View implements SensorEventListener {
     private boolean handsAllow(int control) {
         int hands=weaponSlots;
         if(!editing) {
+            if(control==TouchLayout.USE)return useVisible;
             if(control==TouchLayout.HACK)return (vehicleFlags&CONTEXT_HACK)!=0;
             if(control==TouchLayout.RESCUE)return (vehicleFlags&CONTEXT_RESCUE)!=0;
             if(control==TouchLayout.HARVEST)return (vehicleFlags&CONTEXT_HARVEST)!=0;
@@ -682,6 +693,7 @@ final class GameControls extends View implements SensorEventListener {
     }
     private int displayMode(int control) {
         if(customDisplay[control]>=0)return customDisplay[control];
+        if(control==TouchLayout.DIARY)return TouchLayout.IN_RADIAL|(showDiary?TouchLayout.ON_SCREEN:0);
         if(control==TouchLayout.PREVIOUS||control==TouchLayout.NEXT)return 0;
         if(control==TouchLayout.FIRE2||(control==TouchLayout.MORE&&!showMore)||(control==TouchLayout.USE&&!showUse))return 0;
         return TouchLayout.ON_SCREEN|(TouchLayout.defaultRadial(control)?TouchLayout.IN_RADIAL:0);
@@ -707,6 +719,7 @@ final class GameControls extends View implements SensorEventListener {
         case TouchLayout.JUMP:return TouchIcons.JUMP;
         case TouchLayout.DUCK:return TouchIcons.DUCK;
         case TouchLayout.USE:case TouchLayout.RESCUE:return TouchIcons.USE;
+        case TouchLayout.DIARY:return TouchIcons.HORN;
         case TouchLayout.AIM:return TouchIcons.ALT;
         case TouchLayout.HARVEST:return TouchIcons.HEAL;
         case TouchLayout.HACK:return TouchIcons.HACK;
@@ -732,6 +745,7 @@ final class GameControls extends View implements SensorEventListener {
         case TouchLayout.JUMP:return text("Jump","Прыжок");
         case TouchLayout.DUCK:return text("Crouch","Присесть");
         case TouchLayout.USE:return text("Use","Использовать");
+        case TouchLayout.DIARY:return text("Audio diary","Аудиодневник");
         case TouchLayout.AIM:return text("Aim","Прицел");
         case TouchLayout.RESCUE:return text("Rescue","Спасти");
         case TouchLayout.HARVEST:return text("Harvest ADAM","Собрать ADAM");
@@ -751,7 +765,9 @@ final class GameControls extends View implements SensorEventListener {
     }
     private String accessibilityLabel(int control) {
         switch(control) {
-        case TouchLayout.WEAPON:return reloadRadial?text("Tap to reload, hold and drag to choose from the equipped weapon or plasmid category",
+        case TouchLayout.WEAPON:return swipeSwitch?text("Tap to reload, swipe sideways for weapons or vertically for plasmids",
+            "Касание — перезарядка, смахивание вбок — оружие, по вертикали — плазмиды"):
+            reloadRadial?text("Tap to reload, hold and drag to choose from the equipped weapon or plasmid category",
             "Касание — перезарядка, удерживайте и ведите для выбора в текущей категории оружия или плазмидов"):
             reloadDoubleTap?text("Tap to reload, swipe to cycle, double-tap to switch weapon and plasmid",
                 "Касание — перезарядка, смахивание — смена, двойное касание — оружие или плазмид"):
@@ -1754,6 +1770,19 @@ final class GameControls extends View implements SensorEventListener {
             input.stick(reload.stickX(),reload.stickY());
             weaponPicker=true;return;
         }
+        if(swipeSwitch&&!iosScheme()) {
+            boolean first=reload.swipeRow()<0;
+            if(reload.swipe(x,y,dp)) {
+                if(first) {
+                    removeCallbacks(weaponHold);
+                    swipeInventory.update(GameActivity.nativeTouchInventory(cursorContext));
+                }
+                InventoryBar.Selection item=swipeInventory.relativeSelection(reload.swipeRow(),reload.swipeStep());
+                if(item!=null&&GameActivity.nativeTouchInventorySelect(item.phase,item.image,item.itemClass,cursorContext))
+                    weaponTick();
+            }
+            return;
+        }
         // The wheel uses the finger as its stick. A swipe must not cycle or cancel the hold.
         if(reloadRadial||weaponSwitch)return;
         float dx=x-weaponX,dy=y-weaponY;
@@ -1794,6 +1823,9 @@ final class GameControls extends View implements SensorEventListener {
             int id=weaponId;weaponId=-1;weaponPicker=false;reload.exit();input.up(id,x,y,time);return;
         }
         removeCallbacks(weaponHold);
+        // Android can send only DOWN and UP for a quick flick.
+        boolean swipe=swipeSwitch&&!iosScheme();
+        if(swipe&&!reload.open())weaponMove(x,y);
         float slop=ViewConfiguration.get(getContext()).getScaledTouchSlop();
         int flags=reload.up(x,y,time,slop,dp,(vehicleFlags&IOS_ACTIVE_PLASMID)!=0);
         int id=weaponId;weaponId=-1;
@@ -1802,7 +1834,7 @@ final class GameControls extends View implements SensorEventListener {
             input.stick(0,0);weaponPicker=false;input.up(id,x,y,time);return;
         }
         weaponPicker=false;
-        if(!reloadRadial&&!weaponSwitch)weaponMove(x,y);
+        if(!swipe&&!reloadRadial&&!weaponSwitch)weaponMove(x,y);
         input.up(id,x,y,time);
         if((flags&ReloadGesture.TOGGLE)!=0){input.pulse(TouchInput.ALT);return;}
         if((flags&ReloadGesture.RELOAD)!=0){
@@ -1913,8 +1945,7 @@ final class GameControls extends View implements SensorEventListener {
         items[count++]=SEATS;
         items[count++]=TOOLS;
         if(inRadial(TouchLayout.AIM))items[count++]=TouchInput.BEST;
-        // Retail Default/User.ini: T=PlayOldestUnreadLog; keep it on the health-gauge wheel.
-        items[count++]=TouchInput.LOG;
+        if(inRadial(TouchLayout.DIARY))items[count++]=TouchInput.LOG;
         for(int control:TouchLayout.ORDER) {
             if(!TouchLayout.defaultRadial(control)&&availableInRadial(control))items[count++]=PIE_CONTROL-control;
         }
@@ -2141,6 +2172,8 @@ final class GameControls extends View implements SensorEventListener {
             "Drag on the right to look · Fire shoots without turning the view",
             fireLook?"Ведите пальцем справа — обзор · держите «Огонь» и ведите — стрельба с прицеливанием":
             "Ведите пальцем справа — обзор · «Огонь» стреляет и не крутит камеру");
+        else if(swipeSwitch&&handsAllow(TouchLayout.WEAPON)&&(hintsSeen&HINT_WEAPON)==0)offer(HINT_WEAPON,
+            "Swipe Reload sideways for weapons or vertically for plasmids","Перезарядка — касание · вбок — оружие · по вертикали — плазмиды");
         else if(handsAllow(TouchLayout.WEAPON)&&(hintsSeen&HINT_WEAPON)==0)offer(HINT_WEAPON,reloadRadial?"Reload: tap · hold and drag to choose a weapon or plasmid":"Reload: tap · cycle: swipe",
             reloadRadial?"Перезарядка — касание · удерживайте и ведите, чтобы выбрать оружие или плазмид":"Перезарядка — касание · смена — смахивание");
         else if((weaponSlots&HANDS_HOLDING)!=0&&(hintsSeen&HINT_AMMO)==0)offer(HINT_AMMO,"Hold the ammo counter to switch ammo types",

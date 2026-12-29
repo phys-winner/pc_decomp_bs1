@@ -536,6 +536,69 @@ SEAMS = [
 ]
 
 
+for _crt_va, _first in {
+    0x10014FB0: "PUSH32(esp, ebp); /* 0x10014FB0: push ebp */",
+    0x10015320: "PUSH32(esp, ebp); /* 0x10015320: push ebp */",
+    0x10014A20: "edx = MEM32(esp + 0xC); /* 0x10014A20: mov edx, dword ptr [esp + 0xc] */",
+    0x100158E6: "PUSH32(esp, ebp); /* 0x100158E6: push ebp */",
+    0x100144D0: "ecx = MEM32(esp + 0x4); /* 0x100144D0: mov ecx, dword ptr [esp + 4] */",
+}.items():
+    SEAMS.append((_crt_va, _first,
+        "{ extern int void_bs1_crt_leaf(uint32_t); RECOMP_REGS_OUT(); "
+        f"if (void_bs1_crt_leaf(0x{_crt_va:08X}u)) {{ RECOMP_REGS_IN(); RECOMP_FLAGS_IN(); "
+        "RECOMP_FLAGS_OUT(); RECOMP_REGS_OUT(); return; } }\n    " + _first,
+        2 if _crt_va == 0x100144D0 else 1))
+
+_atlas_search = "    ebx = 0; /* 0x10C19307: xor ebx, ebx */"
+_atlas_end = "    edi = MEM32(0x112BED0C); /* 0x10C19E44: mov edi, dword ptr [0x112bed0c] */"
+SEAMS.extend([
+    (0x10C19307, _atlas_search, _atlas_search + "\n    { extern uint32_t void_bs1_atlas_start(uint32_t, uint32_t); "
+        "ebx = void_bs1_atlas_start(MEM32(ebp + 0x10), MEM32(ebp + 0x14)); }"),
+    (0x10C19E44, _atlas_end, "    { extern void void_bs1_atlas_done(void); void_bs1_atlas_done(); }\n" + _atlas_end),
+])
+
+
+def route_native_leaves(generated, lifted, dispatch, copies, folder):
+    """Keep the original symbols and branch profiles available for fallback and comparison."""
+    # render_state uses the ordinal directly. Verify the table in the actual
+    # rebased image as well as the original input hash in generated_sources.
+    with (generated / "input/Bioshock.exe").open("rb") as image:
+        image.seek(0x9FE88)  # 1099FE88 in the pinned Classic image
+        if hashlib.sha256(image.read(31 * 4)).hexdigest() != "e15e6801658f93572f9c598dbdf9e98d63023afbbbd10a667e33ea46056eae02":
+            raise ValueError("Unexpected Classic render-state jump table")
+    header = (ROOT / "android/host/bs1_native_leaves.h").read_text()
+    names = re.findall(r"^BS1_\w+\(([0-9A-F]{8}), \w+\)$", header, re.M)
+    if not names or len(set(names)) != len(names):
+        raise ValueError("Invalid native entry list")
+    target = "|".join(names)
+    call = re.compile(r"\b(RECOMP_CALL(?:_P)?\(\s*)sub_(" + target + r")\b")
+    entries = re.compile(r"(\{0x(" + target + r")u, )sub_\2(?=\})")
+    counts = dict.fromkeys(names, 0)
+    for source in lifted:
+        if source != dispatch and source.parent != generated / "bioshock":
+            continue
+        text = copies.get(source, source).read_text()
+        used = set()
+
+        def redirect(match):
+            name = match[2]
+            counts[name] += 1
+            used.add(name)
+            return match[1] + "void_bs1_wrap_" + name
+
+        text = (entries if source == dispatch else call).sub(redirect, text)
+        if source == dispatch and used != set(names):
+            raise ValueError(f"Native entries missing from dispatch: {set(names) - used}")
+        if used:
+            target_file = folder / ("dispatch.c" if source == dispatch else source.name)
+            target_file.parent.mkdir(parents=True, exist_ok=True)
+            declarations = "".join(f"extern void void_bs1_wrap_{n}(void);\n" for n in sorted(used))
+            if not target_file.exists() or target_file.read_text() != declarations + text:
+                target_file.write_text(declarations + text)
+            copies[source] = target_file
+    return counts
+
+
 def generated_sources(folder):
     if folder == ROOT / "build/host-smoke":
         return [folder / "dispatch.c"], {}
@@ -611,6 +674,7 @@ def parse_args(argv=None):
                         help="perf A/B: ThinLTO for android/host and android/render10 C objects (not guest_mem.c)")
     pgo = parser.add_mutually_exclusive_group()
     pgo.add_argument("--pgo-generate", action="store_true", help="Instrument lifted BioShock TUs")
+    parser.add_argument("--state-locals", action="store_true", help="Localize proven guest register accesses after the x87 pass")
     pgo.add_argument("--pgo-use", type=Path, metavar="FILE",
                      help="Use a strict LLVM instrumentation profile (default: " + DEFAULT_PGO_PROFILE.relative_to(ROOT).as_posix() + ")")
     pgo.add_argument("--no-pgo", action="store_true",
@@ -624,6 +688,8 @@ def parse_args(argv=None):
             parser.error(f"default PGO profile not found: {DEFAULT_PGO_PROFILE}; "
                          "train one with --pgo-generate or build with --no-pgo")
         args.pgo_use = DEFAULT_PGO_PROFILE
+    if args.state_locals and (not args.x87_locals or args.x87_check or args.diagnostics):
+        parser.error("--state-locals requires --x87-locals and excludes --x87-check and --diagnostics")
     if args.pgo_use:
         args.pgo_use = args.pgo_use.resolve()
         if not args.pgo_use.is_file():
@@ -713,6 +779,12 @@ def main():
             if not target.is_file() or target.read_text(errors="replace") != patched:
                 target.write_text(patched)
             x87_map[source] = target
+    state_receipt = None
+    if args.state_locals:
+        import state_locals
+        state_map, state_receipt = state_locals.rewrite_sources(generated, lifted, x87_map, out.parent / "statesrc", SEAMS)
+        x87_map.update(state_map)
+    native_entries = route_native_leaves(generated, lifted, filtered_dispatch, x87_map, out.parent / "nativesrc")
     for source in lifted:
         flags = (common + ["-w", "-DRECOMP_GENERATED_CODE"] if source == filtered_dispatch
                  else local_hot_flags if source == generated / "bioshock/functions_0091.c" else generated_flags)
@@ -843,6 +915,7 @@ def main():
                "native_dependencies": {path.relative_to(ROOT).as_posix(): digest for path, digest in native_pinned.items()},
                "launcher_native_headers": launcher_headers,
                "x87_locals": x87_receipt,
+               "native_entries": native_entries, "state_locals": state_receipt,
                "pgo": {"mode": "generate" if args.pgo_generate else "use" if args.pgo_use else None,
                        "profdata_sha256": pgo_sha256},
                "cpu_tune": args.cpu_tune or None, "lto_host": args.lto_host,

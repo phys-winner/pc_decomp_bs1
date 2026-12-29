@@ -822,6 +822,7 @@ static void_thread *thread_new(uint32_t guest_stack)
     t->regs.esp = t->stack_hi - 0x100;
     t->regs.fs = tib;
     t->regs.fpu_cw = 0x027F;
+    t->regs.fpu_tw = 0xffff;
     t->regs.fp_round_mask = t->regs.fp_store_mask = ~0ull;   /* fp_cw_masks(0x027F) */
     t->regs.fpu_cmp = 1;
     t->regs.mxcsr = 0x1F80;

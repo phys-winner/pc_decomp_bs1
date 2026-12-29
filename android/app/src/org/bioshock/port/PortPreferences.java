@@ -20,6 +20,9 @@ final class PortPreferences {
 
     private final File file;
     private final Properties values = new Properties();
+    // Session overrides fall back to the live profile, including after reloadIfChanged().
+    // Only values is ever saved, so an interrupted game cannot leave a preset in the profile.
+    private final Properties session = new Properties(values);
     private long lastModified;
     private long lastLength;
     private boolean dirty;
@@ -32,6 +35,11 @@ final class PortPreferences {
 
     private static String key(String name) {
         return name.toLowerCase(Locale.ROOT);
+    }
+
+    synchronized void useLowGraphics() {
+        session.setProperty("renderscale", "50");
+        session.setProperty("upscaler", "0");
     }
 
     private void load() throws IOException {
@@ -47,12 +55,12 @@ final class PortPreferences {
     }
 
     synchronized String getString(String name, String fallback) {
-        return values.getProperty(key(name), fallback);
+        return session.getProperty(key(name), fallback);
     }
 
     synchronized int getInt(String name, int fallback) {
         try {
-            return Integer.parseInt(values.getProperty(key(name)));
+            return Integer.parseInt(session.getProperty(key(name)));
         } catch (NumberFormatException | NullPointerException error) {
             return fallback;
         }
@@ -60,7 +68,7 @@ final class PortPreferences {
 
     synchronized float getFloat(String name, float fallback) {
         try {
-            float value = Float.parseFloat(values.getProperty(key(name)));
+            float value = Float.parseFloat(session.getProperty(key(name)));
             return Float.isFinite(value) ? value : fallback;
         } catch (NumberFormatException | NullPointerException error) {
             return fallback;
@@ -68,7 +76,7 @@ final class PortPreferences {
     }
 
     synchronized boolean getBoolean(String name, boolean fallback) {
-        String value = values.getProperty(key(name));
+        String value = session.getProperty(key(name));
         if (value == null) return fallback;
         if ("true".equalsIgnoreCase(value) || "1".equals(value)) return true;
         if ("false".equalsIgnoreCase(value) || "0".equals(value)) return false;
@@ -78,6 +86,11 @@ final class PortPreferences {
     synchronized void put(String name, Object value) {
         String text = String.valueOf(value);
         String normalized = key(name);
+        // containsKey ignores the defaults. The game menu can tune the preset for this run.
+        if (session.containsKey(normalized)) {
+            session.setProperty(normalized, text);
+            return;
+        }
         if (text.equals(values.getProperty(normalized))) return;
         values.setProperty(normalized, text);
         dirty = true;

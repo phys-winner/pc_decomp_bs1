@@ -16,6 +16,7 @@ final class ReloadGesture {
     private long downAt, lastUp = Long.MIN_VALUE;
     private float originX, originY, x, y, stickX, stickY, travel;
     private int mode = -1;
+    private int swipeRow = -1, swipeStep;
     private boolean aimed, paused;
 
     int down(float x, float y, long time) {
@@ -27,11 +28,13 @@ final class ReloadGesture {
         stickX = stickY = 0;
         travel = 0;
         mode = -1;
+        swipeRow = -1;
+        swipeStep = 0;
         aimed = false;
         return extra;
     }
 
-    boolean wantsHold() { return radial && state == HELD; }
+    boolean wantsHold() { return radial && state == HELD && swipeRow < 0; }
     boolean open() { return state == OPEN; }
     boolean paused() { return paused; }
     int state() { return state; }
@@ -39,10 +42,28 @@ final class ReloadGesture {
     float stickX() { return stickX; }
     float stickY() { return stickY; }
     boolean aimed() { return aimed; }
+    int swipeRow() { return swipeRow; }
+    int swipeStep() { return swipeStep; }
+
+    /** Lock the first clear axis. A long jump between motion events still crosses every 60 dp step. */
+    boolean swipe(float x, float y, float density) {
+        if (state != HELD || !(density > 0)) return false;
+        float dx = (x - originX) / density, dy = (originY - y) / density;
+        if (swipeRow < 0) {
+            if (Math.abs(dx) >= 36 && Math.abs(dx) >= 1.4f * Math.abs(dy)) swipeRow = WEAPON;
+            else if (Math.abs(dy) >= 36 && Math.abs(dy) >= 1.4f * Math.abs(dx)) swipeRow = PLASMID;
+            else return false;
+        }
+        float distance = swipeRow == WEAPON ? dx : dy;
+        int next = Math.abs(distance) < 36 ? 0 : (distance > 0 ? 1 : -1) * (1 + (int)((Math.abs(distance) - 36) / 60));
+        if (next == swipeStep) return false;
+        swipeStep = next;
+        return true;
+    }
 
     /** The finger may already have moved. Opening applies that offset immediately. */
     int holdMatured(boolean equippedPlasmid, float density) {
-        if (!radial || state != HELD) return 0;
+        if (!wantsHold()) return 0;
         state = OPEN;
         paused = true;
         mode = equippedPlasmid ? PLASMID : WEAPON;
@@ -76,7 +97,7 @@ final class ReloadGesture {
         state = IDLE;
         travel = Math.max(travel, (float)Math.hypot(x - originX, y - originY));
         // A swipe that returns to the button is still a swipe, not a second reload.
-        boolean tap = travel <= slopPx * 1.5f;
+        boolean tap = swipeRow < 0 && travel <= slopPx * 1.5f;
         boolean quick = time - downAt < HOLD_MS;
         if (!tap) {
             lastUp = Long.MIN_VALUE;

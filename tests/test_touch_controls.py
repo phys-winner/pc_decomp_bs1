@@ -110,7 +110,7 @@ class PortPreferences{int bits;void put(String key,int value){assert key.equals(
 public class GameplayHintCheck extends Base{
     static final int HINT_LOOK=1,HINT_WEAPON=128,HINT_ACTIONS=256,HINT_VITALS=1024,HINT_AMMO=2048,TOOL_DONE=0,TOOL_RESET=1,TOOL_BUTTONS=2;
     static final int CONTEXT_CINEMATIC=1<<12,CONTEXT_VITALS=1<<13,HANDS_PLASMID=1<<18,HANDS_HOLDING=1<<16;
-    boolean vitalsControl=true,touchEnabled=true,touchPrompts=true,reloadRadial,fireLook=true;void drawVitals(Canvas c){}
+    boolean vitalsControl=true,touchEnabled=true,touchPrompts=true,reloadRadial,swipeSwitch,fireLook=true;void drawVitals(Canvas c){}
     int vehicleFlags,weaponSlots;final Runnable hintCheck=()->{};
     void postDelayed(Runnable job,long delay){assert job==hintCheck&&delay>0;}
     boolean handsAllow(int control){return control==TouchLayout.WEAPON;}
@@ -251,7 +251,7 @@ public class BioShockGestures {
     static final int PIE_ACTIONS=0,PIE_ABILITIES=1,PIE_TOOLS=2,PIE_CONTROL=-100,SEATS=-6,MORE_MAIN=-7,TOOLS=-9,
         SETTINGS=-3,MORE=-1,MODE=-2,KEYBOARD=-4,WEAPON=-5,CONTEXT_CINEMATIC=1<<12,CONTEXT_MOVEMENT_ONLY=1<<14;
     static final int IOS_ACTIVE_PLASMID=1<<28;
-    boolean reloadRadial,reloadDoubleTap,weaponSwitch;
+    boolean reloadRadial,reloadDoubleTap,weaponSwitch,swipeSwitch,showDiary;
     final ReloadGesture reload=new ReloadGesture();
     boolean iosScheme(){return false;}
     static class Capture implements TouchInput.Sink {
@@ -264,6 +264,14 @@ public class BioShockGestures {
     static final int PICKER_ACTIVE=1<<21;
     static class GameActivity {
         static int phase,slot,aimMode=-2,aimCommit=-1;
+        static int selected,reads;
+        static int[] nativeTouchInventory(long context){
+            ++reads;
+            return new int[]{3,2,1,6,0,11,16, 1,11, 2,12, 3,13, 6,16, 8,18};
+        }
+        static boolean nativeTouchInventorySelect(int p,int image,int cls,long context){
+            phase=p;slot=image;selected=cls;return true;
+        }
         static boolean nativeTouchWeapon(int p,int s,long c){phase=p;slot=s;return true;}
         static void nativeRadialAim(int mode,int commit){aimMode=mode;aimCommit=commit;}
     }
@@ -275,7 +283,7 @@ public class BioShockGestures {
     static final int HINT_VITALS=1024;
     void markHint(int hint){assert hint==HINT_VITALS;}
     boolean playing=true,touchEnabled=true,showUse=true,showMore,showWeaponBar=true;
-    final InventoryBar inventoryBar=new InventoryBar();
+    final InventoryBar inventoryBar=new InventoryBar(),swipeInventory=new InventoryBar();
     static class SystemClock {static long uptimeMillis(){return 100;}}
     boolean inventoryBarAvailable(){return vehicleFlags==0;}
     void refreshInventory(){}
@@ -330,6 +338,22 @@ public class BioShockGestures {
         pause();g.weaponDown(10,100,100,0);before=g.ticks;g.weaponMove(180,100);pause();g.weaponMove(100,100);g.weaponUp(100,100,900);
         assert g.ticks-before==2;
         assert (g.capture.pressed&TouchInput.RELOAD)==0;g.clean();
+        g.swipeSwitch=true;
+        g.weaponDown(12,100,100,0);g.weaponMove(135,100);
+        assert GameActivity.reads==0;
+        g.weaponMove(136,100);assert GameActivity.phase==11&&GameActivity.selected==12;
+        g.weaponMove(201,400);assert GameActivity.phase==11&&GameActivity.selected==13;
+        g.weaponMove(100,400);assert GameActivity.selected==11;
+        g.weaponUp(100,100,200);assert GameActivity.reads==1&&g.capture.pressed==0;g.clean();
+        g.dp=2;g.weaponDown(13,100,100,0);g.weaponUp(100,28,40);
+        assert GameActivity.phase==12&&GameActivity.selected==18&&GameActivity.slot==8;
+        assert g.capture.pressed==0;g.clean();g.dp=1;
+        g.reloadRadial=true;g.weaponDown(14,100,100,0);assert g.pending;
+        g.weaponMove(30,100);assert !g.pending&&!g.reload.wantsHold();
+        g.weaponUp(30,100,400);assert GameActivity.phase==11&&GameActivity.selected==13;g.clean();
+        g.weaponDown(15,100,100,0);g.hold();g.weaponMove(100,28);g.weaponUp(100,28,400);
+        assert GameActivity.reads==3&&g.capture.pressed==TouchInput.PICKER;g.clean();
+        g.reloadRadial=false;g.swipeSwitch=false;
         // A quick second tap toggles hands and does not reload again.
         g.reloadDoubleTap=true;
         g.weaponDown(40,100,100,0);g.weaponUp(100,100,80);assert g.capture.pressed==TouchInput.RELOAD;
@@ -388,6 +412,10 @@ public class BioShockGestures {
         assert primary.length==9&&primary[0]==TouchInput.HEAL&&primary[1]==TouchInput.HACK;
         assert contains(primary,TouchInput.RESCUE)&&contains(primary,TouchInput.HELP)&&contains(primary,TouchInput.BEST)&&contains(primary,TouchInput.TAUNT);
         assert primary[primary.length-1]==TouchInput.LOG;
+        assert g.action(TouchLayout.DIARY)==TouchInput.LOG;
+        g.customDisplay[TouchLayout.DIARY]=TouchLayout.ON_SCREEN;
+        assert !contains(g.pieItems(PIE_ACTIONS),TouchInput.LOG);
+        g.customDisplay[TouchLayout.DIARY]=-1;
         assert g.action(TouchLayout.PREVIOUS)==TouchInput.PREVIOUS&&g.action(TouchLayout.NEXT)==TouchInput.NEXT;
         for(int control:new int[]{TouchLayout.PREVIOUS,TouchLayout.NEXT}){
             assert g.displayMode(control)==0;
@@ -602,7 +630,7 @@ class EditorBase { public boolean performEditorAction(int action){return false;}
 public class ImeGuardCheck extends EditorBase {
     static final int CONTEXT_USE=1<<4,CONTEXT_HACK=1<<5,CONTEXT_RESCUE=1<<6,CONTEXT_HARVEST=1<<7,
         CONTEXT_REROLL=1<<8,CONTEXT_VALID=1<<9,CONTEXT_AIMING=1<<10,CONTEXT_CAN_AIM=1<<11,CONTEXT_CINEMATIC=1<<12,CONTEXT_MOVEMENT_ONLY=1<<14;
-    boolean touchEnabled=true,showUse=true;
+    boolean touchEnabled=true,showUse=true,showDiary,useVisible=true;
     static final int MORE=-1,MODE=-2,SETTINGS=-3,KEYBOARD=-4,WEAPON=-5,SEATS=-6,MORE_MAIN=-7,QUICKSAVE=-8,VEHICLE_SEAT_JUMP=4;
     boolean editing,authoritative=true,playing,imeRequested=true,showMore;int profile,vehicleFlags,weaponSlots;
     static final int HANDS_HOLDING=1<<16,HANDS_WEAPON=1<<17,HANDS_PLASMID=1<<18,HANDS_MELEE=1<<19,HANDS_VALID=1<<20;
@@ -638,6 +666,13 @@ public class ImeGuardCheck extends EditorBase {
         int[] foot={TouchLayout.FIRE,TouchLayout.ALT,TouchLayout.JUMP,TouchLayout.DUCK,TouchLayout.USE,
             TouchLayout.WEAPON,TouchLayout.PAUSE};
         assert view.only(foot)&&view.action(TouchLayout.WEAPON)==WEAPON&&view.action(TouchLayout.USE)==TouchInput.USE;
+        view.showDiary=true;assert view.visible(TouchLayout.DIARY);view.showDiary=false;
+        TouchVisibility policy=new TouchVisibility();
+        assert policy.showUse(false,false,false,0);
+        assert policy.showUse(true,true,false,300);
+        assert policy.showUse(true,false,false,499);
+        view.useVisible=policy.showUse(true,false,false,500);assert !view.visible(TouchLayout.USE);
+        view.useVisible=policy.showUse(true,false,true,600);assert view.visible(TouchLayout.USE);
         view.vehicleFlags|=CONTEXT_CINEMATIC;
         assert view.only(TouchLayout.PAUSE);
         view.vehicleFlags=CONTEXT_MOVEMENT_ONLY;
@@ -668,7 +703,7 @@ public class ImeGuardCheck extends EditorBase {
         // The layout editor moves the same controls except Pause, which keeps its corner.
         view.editing=true;assert view.only(TouchLayout.FIRE,TouchLayout.ALT,TouchLayout.JUMP,TouchLayout.DUCK,
             TouchLayout.USE,TouchLayout.WEAPON,TouchLayout.AIM,TouchLayout.RESCUE,TouchLayout.HARVEST,TouchLayout.REROLL,TouchLayout.HACK,
-            TouchLayout.MORE,TouchLayout.FIRE2,TouchLayout.PREVIOUS,TouchLayout.NEXT);view.editing=false;view.profile=0;
+            TouchLayout.MORE,TouchLayout.FIRE2,TouchLayout.PREVIOUS,TouchLayout.NEXT,TouchLayout.DIARY);view.editing=false;view.profile=0;
         // Optional cycling actions share the screen/More display flags of other controls.
         assert !view.visible(TouchLayout.PREVIOUS)&&!view.visible(TouchLayout.NEXT);
         view.customDisplay[TouchLayout.PREVIOUS]=TouchLayout.ON_SCREEN;
@@ -707,6 +742,7 @@ public class ImeGuardCheck extends EditorBase {
             path.write_text(program, encoding="utf-8")
             subprocess.run([java / "javac.exe", "--release", "8", "-d", temporary,
                             ROOT / "android/app/src/org/bioshock/port/TouchText.java",
+                            ROOT / "android/app/src/org/bioshock/port/TouchVisibility.java",
                             touch_input_source(temporary),
                             ROOT / "android/app/src/org/bioshock/port/TouchLayout.java", path], check=True)
             subprocess.run([java / "java.exe", "-ea", "-cp", temporary, "org.bioshock.port.ImeGuardCheck"], check=True)
@@ -891,7 +927,7 @@ import java.util.ArrayList;
 public class GeometryCheck {
     static final int CONTEXT_USE=1<<4,CONTEXT_HACK=1<<5,CONTEXT_RESCUE=1<<6,CONTEXT_HARVEST=1<<7,
         CONTEXT_REROLL=1<<8,CONTEXT_VALID=1<<9,CONTEXT_AIMING=1<<10,CONTEXT_CAN_AIM=1<<11,CONTEXT_CINEMATIC=1<<12,CONTEXT_MOVEMENT_ONLY=1<<14;
-    boolean touchEnabled=true,showUse=true;
+    boolean touchEnabled=true,showUse=true,showDiary,useVisible=true;
     static final int MORE=-1,MODE=-2,SETTINGS=-3,KEYBOARD=-4,WEAPON=-5,SEATS=-6,MORE_MAIN=-7,QUICKSAVE=-8,VEHICLE_SEAT_JUMP=4,HUD_MAP=1<<15;
     int vehicleFlags,weaponSlots=HUD_MAP; // The minimap shown: the strictest HUD.
     // Hand bits from the game (bioshock_touch.c); without HANDS_VALID every combat button stays available.
@@ -966,6 +1002,7 @@ public class GeometryCheck {
         // Fire keeps its 92dp target; duplicate fire, ammo and quicksave buttons are hidden.
         assert Math.abs(g.controlR[TouchLayout.FIRE]-46*3)<.01f&&g.controlR[TouchLayout.DUCK]>=31*3-.01f;
         assert !g.shown[TouchLayout.FIRE2]&&!g.shown[TouchLayout.BOARD]&&!g.shown[TouchLayout.SCORES];
+        g.showDiary=true;g.check("diary");assert g.shown[TouchLayout.DIARY];g.showDiary=false;
         // The original weapon bar (UTHUD defaults), five cards with one selected, at 100 and 150 percent HUD.
         float[] bar=TouchLayout.weaponBar(0,0,2400,1080,1,5);
         assert Math.abs(bar[4]-75f/1280*2400)<.01f&&Math.abs(bar[2]-bar[0]-5.5f*bar[4])<.01f;

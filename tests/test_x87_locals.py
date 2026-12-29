@@ -12,7 +12,7 @@ x87 arguments. A run that leaves the tested set (an unlisted callee, an
 indirect call) or faults is skipped for both copies before comparison.
 
 Compared: every byte of the guest window and image data, EAX..EBP, ESP, the
-published flags, the x87 compare state and control word, MXCSR, XMM, MMX, the
+published flags, the x87 compare state, control, status and tag words, TOP bias, MXCSR, XMM, MMX, the
 window position and every live window slot with its integer shadow, and zero
 protocol violations. Only words that are NaN in both runs may differ in their
 payload (the compiler may commute a NaN-propagating operation). A second run
@@ -86,6 +86,8 @@ double g_st_win[RECOMP_X87_SLOTS];
 int64_t g_st_i64_win[RECOMP_X87_SLOTS];
 int g_fp_sp = RECOMP_X87_SLOTS / 2, g_fp_top, void_fpu_cmp = 1;
 uint16_t g_fpu_cw = 0x027F, g_seg_cs, g_seg_ds, g_seg_es, g_seg_fs, g_seg_gs, g_seg_ss;
+uint16_t g_fpu_sw, g_fpu_tw = 0xffff;
+unsigned g_fpu_top_bias;
 void (*recomp_yield_hook)(void), (*recomp_spin_hook)(void);
 static sigjmp_buf skip_jump;
 static volatile int in_body, violations;
@@ -137,15 +139,17 @@ static double random_double(int heavy) {
     if (heavy && next() % 4 == 0) { uint32_t b = special_bits(); float f; memcpy(&f, &b, 4); return (double)f; }
     return ((double)(int32_t)next() / 2147483648.0) * 100.0;
 }
-typedef struct { uint32_t r[8], k, a, b, cf, mxcsr; int cmp, sp, top; uint16_t cw; xmm_t xmm[8]; uint64_t mm[8]; } regs_t;
+typedef struct { uint32_t r[8], k, a, b, cf, mxcsr; int cmp, sp, top; uint16_t cw, sw, tw; unsigned top_bias; xmm_t xmm[8]; uint64_t mm[8]; } regs_t;
 static regs_t snap(void) {
     regs_t s = { { g_eax, g_ecx, g_edx, g_ebx, g_esp, g_ebp, g_esi, g_edi }, g_flag_k, g_flag_a, g_flag_b, g_flag_cf,
-                 g_mxcsr, void_fpu_cmp, g_fp_sp, g_fp_top, g_fpu_cw };
+                 g_mxcsr, void_fpu_cmp, g_fp_sp, g_fp_top, g_fpu_cw, g_fpu_sw, g_fpu_tw, g_fpu_top_bias };
     memcpy(s.xmm, g_xmm, sizeof s.xmm); memcpy(s.mm, g_mm, sizeof s.mm); return s; }
 static void load(const regs_t *s) {
     g_eax = s->r[0]; g_ecx = s->r[1]; g_edx = s->r[2]; g_ebx = s->r[3]; g_esp = s->r[4]; g_ebp = s->r[5]; g_esi = s->r[6]; g_edi = s->r[7];
     g_flag_k = s->k; g_flag_a = s->a; g_flag_b = s->b; g_flag_cf = s->cf; g_mxcsr = s->mxcsr; void_fpu_cmp = s->cmp;
-    g_fp_sp = s->sp; g_fp_top = s->top; g_fpu_cw = s->cw; memcpy(g_xmm, s->xmm, sizeof g_xmm); memcpy(g_mm, s->mm, sizeof g_mm); }
+    g_fp_sp = s->sp; g_fp_top = s->top; g_fpu_cw = s->cw;
+    g_fpu_sw = s->sw; g_fpu_tw = s->tw; g_fpu_top_bias = s->top_bias;
+    memcpy(g_xmm, s->xmm, sizeof g_xmm); memcpy(g_mm, s->mm, sizeof g_mm); }
 static int nan32(uint32_t v) { return (v & 0x7F800000u) == 0x7F800000u && (v & 0x007FFFFFu); }
 static int nan64(uint64_t v) { return (v & 0x7FF0000000000000ull) == 0x7FF0000000000000ull && (v & 0x000FFFFFFFFFFFFFull); }
 
@@ -185,6 +189,7 @@ int main(int argc, char **argv) {
             start.k = next() % 8; start.a = next(); start.b = next(); start.cf = next() & 1;
             start.mxcsr = 0x1F80; start.cmp = (int)(next() % 3) - 1; start.cw = trial % 3 ? 0x027F : 0x037F;
             start.sp = RECOMP_X87_SLOTS / 2; start.top = 0;
+            start.sw = 0; start.tw = 0xffff; start.top_bias = 0;
             for (int x = 0; x < 8; ++x) for (int l = 0; l < 4; ++l) start.xmm[x].u32[l] = random_word(heavy);
             for (int m = 0; m < 8; ++m) start.mm[m] = ((uint64_t)random_word(heavy) << 32) | random_word(heavy);
             /* x87 arguments: c values below the entry depth, plus one bystander. */
@@ -221,6 +226,11 @@ int main(int argc, char **argv) {
             arm(0);
             in_body = 0;
             regs_t got = snap();
+            if (want.sw != got.sw || want.tw != got.tw || want.top_bias != got.top_bias) {
+                fprintf(stderr, "%s trial %u: x87 sw %04X/%04X tw %04X/%04X top_bias %u/%u\n", target->name, trial,
+                        want.sw, got.sw, want.tw, got.tw, want.top_bias, got.top_bias);
+                return 6;
+            }
             for (int r = 0; r < 8; ++r)
                 if (want.r[r] != got.r[r] && nan32(want.r[r]) && nan32(got.r[r])) { ++nan_words; got.r[r] = want.r[r]; }
             if (memcmp(want.r, got.r, sizeof want.r) || want.k != got.k || want.a != got.a || want.b != got.b || want.cf != got.cf ||

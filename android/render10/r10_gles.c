@@ -14,6 +14,7 @@
 #include "r10.h"
 #include "r10_shaderlib.h"
 #include "r10_prune.h"
+#include "r10_journal.h"
 #include "r10_vk_shaders.h"   /* the FSR1 passes as GLSL ES text */
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -97,8 +98,9 @@ static struct {
 /* Draw-state shadow. The draw path sent every binding on every draw (glUseProgram, a format and a binding per
  * vertex attribute, every vertex buffer, uniform range, texture and sampler), and the GL drivers revalidate
  * whatever is touched, repeats included. gles_draw now skips a call whose arguments equal what the previous
- * draw left in this context. Every other entry point of the backend starts with gl_current(), which forgets the
- * shadow, so copies, clears, uploads, the present pass and FSR can bind what they like.
+ * draw left in this context. gl_current() invalidates the shadow so texture uploads, copies, clears, the present
+ * pass and FSR can bind what they like. CPU-only updates and the scratch GL_COPY_WRITE_BUFFER binding
+ * leave the draw bindings alone.
  * BIOSHOCK_R10_DEBUG bit 28 sends everything again (A/B). */
 #define DRAW_UBO_BINDINGS 128
 #define DRAW_UNITS 64
@@ -120,12 +122,17 @@ static void draw_active_texture(GLuint unit)
     if (draw_shadow.active != GL_TEXTURE0 + unit) { glActiveTexture(GL_TEXTURE0 + unit); draw_shadow.active = GL_TEXTURE0 + unit; }
 }
 
-static void gl_current(void)
+static void gl_current_preserve_bindings(void)
 {
-    draw_shadow.valid = 0;   /* gles_draw keeps its values when it was the previous GL work (see there) */
     if (egl_context == EGL_NO_CONTEXT || eglGetCurrentContext() == egl_context) return;
     EGLSurface s = egl_surface != EGL_NO_SURFACE ? egl_surface : egl_pbuffer;
     if (!eglMakeCurrent(egl_display, s, s, egl_context)) void_fatal("[r10] GL context acquire failed %04X", eglGetError());
+}
+
+static void gl_current(void)
+{
+    draw_shadow.valid = 0;
+    gl_current_preserve_bindings();
 }
 
 /* threads.c calls this when the guest thread gives up the machine. */
@@ -193,7 +200,7 @@ typedef struct gl_res {
     uint32_t slice_generation;
     uint64_t slice_serial;
     uint32_t clean_lo, clean_hi;  /* bytes known current since the last writable Unmap */
-    uint32_t cb_offset; uint64_t cb_version; uint32_t cb_generation;   /* constant buffer upload of the ring */
+    uint32_t cb_offset; uint64_t cb_version, cb_data_version; uint32_t cb_generation;   /* ring and CPU versions */
     uint8_t *data;               /* constant buffers of DEFAULT usage: the bytes UpdateSubresource wrote */
     uint8_t *verify_data;        /* QA: bytes supplied for a dedicated dynamic VB/IB */
 } gl_res;
@@ -741,6 +748,7 @@ static int gles_init_inner(r10_device *d);
 static void warm_programs(void);
 static void release_warm_programs(void);
 static void gl_warm_stop(void);
+static void gl_journal_close(void);
 static int gles_init(r10_device *d)
 {
     void_native_worker_offload_begin();
@@ -875,6 +883,7 @@ static void gles_shutdown(r10_device *d)
     r10_pack_mask_totals();
     (void)d;
     gl_warm_stop();
+    gl_journal_close();
     release_warm_programs();
     gl_current();
     release_game_programs();
@@ -1019,10 +1028,14 @@ static void gles_resource_update(r10_device *d, r10_resource *r, uint32_t sub, u
     (void)d;
     gl_res *g = res_be(r);
     if (!g) return;
-    gl_current();
     if (r->desc.dim == R10_DIM_BUFFER) {
-        if (g->data) { memcpy(g->data + x, data, w); ++g->cb_version; return; }
+        if (g->data) {
+            if (data && w) memcpy(g->data + x, data, w);
+            ++g->cb_data_version;
+            return;
+        }
         if (r->desc.bind & D3D10_BIND_CONSTANT_BUFFER) return;
+        gl_current_preserve_bindings();
         if (d->verify_stream && !g->verify_data && (!g->id || (!x && w == r->desc.width)) && r->desc.usage == D3D10_USAGE_DYNAMIC &&
             (r->desc.bind & (D3D10_BIND_VERTEX_BUFFER | D3D10_BIND_INDEX_BUFFER)))
             g->verify_data = calloc(1, r->desc.width);
@@ -1042,6 +1055,7 @@ static void gles_resource_update(r10_device *d, r10_resource *r, uint32_t sub, u
         if (g->verify_data) memcpy(g->verify_data + x, data, w);
         return;
     }
+    gl_current();
     if (r->desc.usage == D3D10_USAGE_STAGING || !g->id || !w) return;
     upload_level(r, g, sub, x, y, z, w, h, depth, data, row_pitch, slice_pitch);
 }
@@ -1425,6 +1439,123 @@ static struct warm_program { r10_warm_pair shader; GLuint id; } warmed[R10_WARM_
 static uint32_t warmed_count;
 static int record_warm_programs;
 
+/* A bounded, library-keyed journal of actual GLES first uses. Render thread only. */
+#define GL_JOURNAL_SLOTS (R10_WARM_MAX * 2u)
+static r10_warm_pair gl_journal[R10_WARM_MAX];
+static uint32_t gl_journal_slots[GL_JOURNAL_SLOTS], gl_journal_count, gl_journal_records;
+static FILE *gl_journal_file;
+static uint64_t gl_journal_flush_at;
+static int gl_journal_dirty;
+static pthread_mutex_t gl_journal_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Called on pause by the activity thread as well as periodically by the renderer. */
+static void gl_journal_flush_locked(void)
+{
+    if (!gl_journal_file || !__atomic_load_n(&gl_journal_dirty, __ATOMIC_RELAXED)) return;
+    if (fflush(gl_journal_file)) { fclose(gl_journal_file); gl_journal_file = NULL; }
+    __atomic_store_n(&gl_journal_dirty, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&gl_journal_flush_at, r10_now_ns(), __ATOMIC_RELAXED);
+}
+void r10_gles_journal_pause(void)
+{
+    pthread_mutex_lock(&gl_journal_lock);
+    gl_journal_flush_locked();
+    pthread_mutex_unlock(&gl_journal_lock);
+}
+
+static unsigned gl_pair_hash(r10_warm_pair p)
+{
+    uint64_t x = p.vs ^ (p.ps + 0x9e3779b97f4a7c15ull + (p.vs << 6) + (p.vs >> 2));
+    return (unsigned)(x ^ (x >> 32)) & (GL_JOURNAL_SLOTS - 1);
+}
+
+static int gl_pair_insert(r10_warm_pair pair, r10_warm_pair *pairs, uint32_t *count, uint32_t *slots)
+{
+    unsigned i = gl_pair_hash(pair);
+    while (slots[i]) {
+        r10_warm_pair old = pairs[slots[i] - 1];
+        if (old.vs == pair.vs && old.ps == pair.ps) return 0;
+        i = (i + 1) & (GL_JOURNAL_SLOTS - 1);
+    }
+    if (*count >= R10_WARM_MAX) return 0;
+    pairs[*count] = pair;
+    slots[i] = ++*count;
+    return 1;
+}
+
+static int gl_pair_valid(r10_warm_pair p)
+{
+    return r10_shaderlib_by_hash(p.vs, 1) && (!p.ps || r10_shaderlib_by_hash(p.ps, 0));
+}
+
+static void gl_journal_open_locked(void)
+{
+    uint64_t key = r10_shaderlib_key();
+    if (!key || !void_data_dir()) return;
+    char path[1200];
+    int n = snprintf(path, sizeof path, "%s/r10-bs1-es-recipes-v1-%016llx.raw", void_data_dir(), (unsigned long long)key);
+    if (n < 0 || (size_t)n >= sizeof path) return;
+    uint8_t header[16] = "BS1GLR1";
+    memcpy(header + 8, &key, sizeof key);
+    FILE *f = r10_journal_open(path, header, sizeof header, sizeof(r10_warm_pair), R10_WARM_MAX, &gl_journal_records);
+    if (!f) { R10_LOG("GLES: local warmup journal unavailable: %s", path); return; }
+    int good = !fseek(f, sizeof header, SEEK_SET);
+    r10_warm_pair pair;
+    for (uint32_t i = 0; good && i < gl_journal_records; ++i) {
+        if (fread(&pair, sizeof pair, 1, f) != 1) { good = 0; break; }
+        if (!gl_pair_valid(pair)) {
+            long end = (long)(sizeof header + (size_t)i * sizeof pair);
+            good = !fseek(f, end, SEEK_SET) && !ftruncate(fileno(f), end);
+            R10_LOG("GLES: discarded %u corrupt journal tail records", gl_journal_records - i);
+            gl_journal_records = i;
+            break;
+        }
+        gl_pair_insert(pair, gl_journal, &gl_journal_count, gl_journal_slots);
+    }
+    if (!good || fseek(f, 0, SEEK_END)) {
+        fclose(f); gl_journal_count = gl_journal_records = 0;
+        memset(gl_journal_slots, 0, sizeof gl_journal_slots); return;
+    }
+    gl_journal_file = f;
+}
+
+static void gl_journal_open(void)
+{
+    pthread_mutex_lock(&gl_journal_lock);
+    gl_journal_open_locked();
+    pthread_mutex_unlock(&gl_journal_lock);
+}
+
+static void gl_journal_record_locked(r10_warm_pair pair)
+{
+    if (!gl_journal_file || gl_journal_records >= R10_WARM_MAX || !gl_pair_valid(pair) ||
+        !gl_pair_insert(pair, gl_journal, &gl_journal_count, gl_journal_slots)) return;
+    if (fwrite(&pair, sizeof pair, 1, gl_journal_file) != 1) {
+        fclose(gl_journal_file);
+        gl_journal_file = NULL;
+        __atomic_store_n(&gl_journal_dirty, 0, __ATOMIC_RELAXED);
+    } else { ++gl_journal_records; __atomic_store_n(&gl_journal_dirty, 1, __ATOMIC_RELAXED); }
+}
+
+static void gl_journal_record(r10_warm_pair pair)
+{
+    pthread_mutex_lock(&gl_journal_lock);
+    gl_journal_record_locked(pair);
+    pthread_mutex_unlock(&gl_journal_lock);
+}
+
+static void gl_journal_close(void)
+{
+    pthread_mutex_lock(&gl_journal_lock);
+    if (gl_journal_file) fclose(gl_journal_file);
+    gl_journal_file = NULL;
+    __atomic_store_n(&gl_journal_dirty, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&gl_journal_flush_at, 0, __ATOMIC_RELAXED);
+    gl_journal_count = gl_journal_records = 0;
+    memset(gl_journal_slots, 0, sizeof gl_journal_slots);
+    pthread_mutex_unlock(&gl_journal_lock);
+}
+
 static void release_warm_programs(void)
 {
     if (!warmed_count) return;
@@ -1500,8 +1631,11 @@ static void *gl_warm_worker(void *arg)
     uint32_t stage_count = 2 * r10_shaderlib_count(), live = 0, made = 0, present = 0, failed = 0, i = 0;
     GLuint *stages = calloc(stage_count, sizeof *stages);
     GLuint null_fs[] = { compile_null_fragment(0), clip_fragment_test ? compile_null_fragment(1) : 0 };
+    /* Recheck the startup prefix on disk (a binary write may have failed).
+     * Do not count those pairs twice or rewind the loading indicator. */
+    const uint32_t reported = __atomic_load_n(&gl_warm_done, __ATOMIC_RELAXED);
     for (; stages && i < gl_warm.count && !__atomic_load_n(&gl_warm.stop, __ATOMIC_ACQUIRE);
-            ++i, __atomic_add_fetch(&gl_warm_done, 1, __ATOMIC_RELAXED)) {
+            ++i, __atomic_store_n(&gl_warm_done, i < reported ? reported : i, __ATOMIC_RELAXED)) {
         r10_warm_pair pair = gl_warm.pairs[i];
         char path[1280];
         const char *cache = program_cache_path(path, pair.vs, pair.ps);
@@ -1545,26 +1679,44 @@ static void gl_warm_stop(void)
     gl_warm.started = 0;
 }
 
+/* Prioritize pairs actually used by this profile. A private copy is handed
+ * to the EGL worker, so game-side additions never invalidate a running pass. */
 static void warm_programs(void)
 {
-    r10_warmup seed;
+    r10_warmup seed = {0};
     int debug = r10_env_int("BIOSHOCK_R10_DEBUG", 0, 0, INT32_MAX);
     record_warm_programs = (debug & R10_DEBUG_RECORD_WARMUP) != 0;
-    if (record_warm_programs || (debug & R10_DEBUG_NO_WARMUP) || !r10_shaderlib_warmup(&seed)) return;
+    if (record_warm_programs || (debug & R10_DEBUG_NO_WARMUP)) return;
+    if (program_cache_dir[0]) gl_journal_open();
+    r10_shaderlib_warmup(&seed);
+    uint32_t *slots = calloc(GL_JOURNAL_SLOTS, sizeof *slots);
+    r10_warm_pair *pairs = malloc(R10_WARM_MAX * sizeof *pairs);
+    uint32_t count = 0;
+    if (slots && pairs) {
+        for (uint32_t i = 0; i < gl_journal_count; ++i)
+            gl_pair_insert(gl_journal[i], pairs, &count, slots);
+        for (uint32_t i = 0; i < seed.pair_count; ++i) {
+            r10_warm_pair pair;
+            memcpy(&pair, seed.pairs + i * sizeof pair, sizeof pair);
+            if (gl_pair_valid(pair)) gl_pair_insert(pair, pairs, &count, slots);
+        }
+    }
+    free(slots);
+    r10_shaderlib_warmup_release();
+    if (!count) { free(pairs); return; }
     const char *env = getenv("BIOSHOCK_R10_WARM_THREADS");
     int background = !(env && *env == '0') && program_cache_dir[0];
-    uint32_t stage_count = 2 * r10_shaderlib_count();
-    GLuint *stages = calloc(stage_count, sizeof *stages);
-    if (!stages) return;
-    uint64_t start = r10_now_ns();
-    uint64_t deadline = start + 4000000000ull;
-    /* The startup pass covers the list's first 512 pairs (the most common); the worker covers the rest. */
-    uint32_t startup = seed.pair_count < 512 ? seed.pair_count : 512;
+    int preload = r10_env_int("BIOSHOCK_R10_PRELOAD", r10_env_int("PORT_OPTION_SHADER_PRELOAD", 1, 0, 1), 0, 1);
+    uint64_t start = r10_now_ns(), deadline = start + (preload ? 6000000000ull : 4000000000ull);
+    uint32_t startup = count < 512 ? count : 512;
+    const uint64_t epoch = void_audio_pause_state();
+    __atomic_store_n(&gl_warm_done, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&gl_warm_total, background ? count : startup, __ATOMIC_RELAXED);
+    __atomic_store_n(&gl_warm_running, 1, __ATOMIC_RELEASE);
     unsigned char cached[512] = {0};
-    /* A few slow links early in the list must not consume time needed to load existing binaries. */
     for (uint32_t i = 0; program_cache_dir[0] && i < startup && r10_now_ns() < deadline; ++i) {
-        r10_warm_pair pair;
-        memcpy(&pair, seed.pairs + i * sizeof pair, sizeof pair);
+        if ((epoch & 1) || void_audio_pause_state() != epoch) break;
+        r10_warm_pair pair = pairs[i];
         char path[1280];
         const char *cache = program_cache_path(path, pair.vs, pair.ps);
         GLuint id = cache ? load_program_binary(cache) : 0;
@@ -1574,10 +1726,14 @@ static void warm_programs(void)
         }
     }
     unsigned cache_hits = warmed_count, compiled = 0;
-    for (uint32_t i = 0; !background && i < startup && r10_now_ns() < deadline; ++i) {
+    /* On a cold profile the startup pass spends its remaining budget linking
+     * programs before gameplay. Always finish the current driver call. */
+    GLuint *stages = (!background || preload) ? calloc(2 * r10_shaderlib_count(), sizeof *stages) : NULL;
+    for (uint32_t i = 0; stages && i < startup && r10_now_ns() < deadline;
+            ++i, __atomic_store_n(&gl_warm_done, i, __ATOMIC_RELAXED)) {
+        if ((epoch & 1) || void_audio_pause_state() != epoch) break;
         if (cached[i]) continue;
-        r10_warm_pair pair;
-        memcpy(&pair, seed.pairs + i * sizeof pair, sizeof pair);
+        r10_warm_pair pair = pairs[i];
         const r10_lib_shader *vs = r10_shaderlib_by_hash(pair.vs, 1), *ps = r10_shaderlib_by_hash(pair.ps, 0);
         if (!vs || (pair.ps && !ps)) continue;
         char path[1280];
@@ -1589,24 +1745,24 @@ static void warm_programs(void)
         if (id && cache) save_program_binary(id, cache);
         if (id) warmed[warmed_count++] = (struct warm_program){pair, id};
     }
-    for (uint32_t i = 0; i < stage_count; ++i) if (stages[i]) glDeleteShader(stages[i]);
+    for (uint32_t i = 0; stages && i < 2 * r10_shaderlib_count(); ++i)
+        if (stages[i]) glDeleteShader(stages[i]);
     free(stages);
-    R10_LOG("GLES: warmed %u/%u programs during startup in %.1f ms, %u from binary cache, %u compiled shader stages",
-            warmed_count, startup, (r10_now_ns() - start) / 1e6, cache_hits, compiled);
-    if (background && (gl_warm.pairs = malloc((size_t)seed.pair_count * sizeof *gl_warm.pairs))) {
-        memcpy(gl_warm.pairs, seed.pairs, (size_t)seed.pair_count * sizeof *gl_warm.pairs);
-        gl_warm.count = seed.pair_count;
-        __atomic_store_n(&gl_warm_done, 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&gl_warm_total, gl_warm.count, __ATOMIC_RELAXED);
-        __atomic_store_n(&gl_warm_running, 1, __ATOMIC_RELEASE);
-        gl_warm.started = !pthread_create(&gl_warm.thread, NULL, gl_warm_worker, NULL);
-        if (!gl_warm.started) {
-            __atomic_store_n(&gl_warm_running, 0, __ATOMIC_RELEASE);
-            free(gl_warm.pairs); gl_warm.pairs = NULL;
-        }
-        else R10_LOG("GLES: saving program binaries of %u recorded pairs in the background", gl_warm.count);
+    R10_LOG("GLES: warmed %u/%u programs during startup in %.1f ms, %u from binary cache, %u compiled shader stages, %u learned, preload %d",
+            warmed_count, startup, (r10_now_ns() - start) / 1e6, cache_hits, compiled, gl_journal_count, preload);
+    if (!background) {
+        __atomic_store_n(&gl_warm_running, 0, __ATOMIC_RELEASE);
+        free(pairs);
+        return;
     }
-    r10_shaderlib_warmup_release();
+    gl_warm.pairs = pairs;
+    gl_warm.count = count;
+    __atomic_store_n(&gl_warm.stop, 0, __ATOMIC_RELEASE);
+    gl_warm.started = !pthread_create(&gl_warm.thread, NULL, gl_warm_worker, NULL);
+    if (!gl_warm.started) {
+        __atomic_store_n(&gl_warm_running, 0, __ATOMIC_RELEASE);
+        free(gl_warm.pairs); gl_warm.pairs = NULL;
+    } else R10_LOG("GLES: saving program binaries of %u recorded pairs in the background", count);
 }
 
 static GLuint shader_id(const r10_shader *s, gl_shader *gs, int clip)
@@ -1670,6 +1826,7 @@ static gl_program *program_for(r10_shader *vs, r10_shader *ps)
         }
         if (r10_dev) ++r10_dev->stats.pipelines;
     }
+    if (p->id) gl_journal_record((r10_warm_pair){p->vs_hash, p->ps_hash});
     if ((record_warm_programs || program_audit) && r10_dev && p->id)
         R10_LOG("GLES first use frame %llu: vs %016llx ps %016llx; compile %llu/%.3f ms; link %llu/%.3f ms; cached-program %llu/%.3f ms; link-call %.3f ms; binary-load %.3f ms; reused %llu",
                 (unsigned long long)r10_dev->frame, (unsigned long long)vs->hash, (unsigned long long)(ps ? ps->hash : 0),
@@ -1798,24 +1955,34 @@ static struct {
     int valid;
 } applied;
 
-static void apply_fixed_state(r10_device *d)
+static void apply_blend_state(r10_device *d)
 {
     r10_state *st = &d->st;
-    if (!applied.valid || applied.blend != st->blend || (st->dirty & (R10_DIRTY_BLEND | R10_DIRTY_BLEND_FACTOR))) {
+    if (!applied.valid || applied.blend != st->blend || (st->dirty & R10_DIRTY_BLEND)) {
         const r10_blend_desc *b = st->blend ? &st->blend->d.blend : &default_blend;
-        for (int i = 0; i < 8 && i < caps.max_draw_buffers; ++i) {
+        /* fbo_for maps holes to GL_NONE. gles_draw invalidates applied on every target
+         * change, so a newly attached slot always gets its masks and blend parameters. */
+        for (int i = 0; (uint32_t)i < st->rtv_count && i < caps.max_draw_buffers; ++i) {
+            if (!st->rtv[i]) continue;
+            uint8_t m = b->mask[i];
             if (b->enable[i]) {
                 glEnablei(GL_BLEND, (GLuint)i);
                 glBlendFuncSeparatei((GLuint)i, gl_blend(b->src), gl_blend(b->dst), gl_blend_alpha(b->src_alpha), gl_blend_alpha(b->dst_alpha));
                 glBlendEquationSeparatei((GLuint)i, gl_blend_op(b->op), gl_blend_op(b->op_alpha));
             } else glDisablei(GL_BLEND, (GLuint)i);
-            uint8_t m = b->mask[i];
             glColorMaski((GLuint)i, (m & 1) != 0, (m & 2) != 0, (m & 4) != 0, (m & 8) != 0);
         }
         if (b->alpha_to_coverage) glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE); else glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
-        glBlendColor(st->blend_factor[0], st->blend_factor[1], st->blend_factor[2], st->blend_factor[3]);
         applied.blend = st->blend;
     }
+    if (!applied.valid || (st->dirty & R10_DIRTY_BLEND_FACTOR))
+        glBlendColor(st->blend_factor[0], st->blend_factor[1], st->blend_factor[2], st->blend_factor[3]);
+}
+
+static void apply_fixed_state(r10_device *d)
+{
+    r10_state *st = &d->st;
+    apply_blend_state(d);
     if (!applied.valid || applied.depth != st->depth || applied.stencil_ref != st->stencil_ref) {
         const r10_depth_desc *z = st->depth ? &st->depth->d.depth : &default_depth;
         int has_depth = st->dsv != NULL;
@@ -1940,7 +2107,7 @@ static void bind_constant_buffers(r10_stage_state *stage, const r10_shader *s)
         const uint8_t *data = g->data ? g->data : r10_buffer_shadow(cb);
         if (!data) continue;
         /* A constant buffer's bytes go into the ring once per version and ring segment. */
-        uint64_t version = g->data ? g->cb_version : cb->version;
+        uint64_t version = g->data ? g->cb_data_version : cb->version;
         if (!g->cb_generation || g->cb_version != version || g->cb_generation + RING_SEGMENTS - 1 <= ring_generation) {
             uint32_t at = ring_alloc(cb->desc.width, (uint32_t)ubo_align);
             if (at == UINT32_MAX) continue;
@@ -2431,6 +2598,9 @@ static uint32_t gles_present(r10_device *d, r10_resource *bb, uint32_t interval)
     gpu_timer_frame(d, 1);
     if (!follow_window()) return DXGI_STATUS_OCCLUDED_;
     gles_perf_switches();
+    if (__atomic_load_n(&gl_journal_dirty, __ATOMIC_RELAXED) &&
+        r10_now_ns() - __atomic_load_n(&gl_journal_flush_at, __ATOMIC_RELAXED) >= 5000000000ull)
+        r10_gles_journal_pause();
     if (!window_swap_queried) {
         EGLint behavior = EGL_BUFFER_DESTROYED;
         EGLBoolean queried = eglQuerySurface(egl_display, egl_surface, EGL_SWAP_BEHAVIOR, &behavior);
@@ -2523,7 +2693,12 @@ static uint8_t *gles_read_region(r10_device *d, r10_resource *r, uint32_t sub, u
     return out;
 }
 
-static void gles_layout_destroy(r10_device *d, r10_layout *l) { (void)d; (void)l; }
+static void gles_layout_destroy(r10_device *d, r10_layout *l)
+{
+    (void)d;
+    /* A subsequent layout can reuse this address for different formats and divisors. */
+    if (draw_shadow.layout == l) draw_shadow.layout = NULL;
+}
 static void gles_state_destroy(r10_device *d, r10_state_object *s)
 {
     (void)d;

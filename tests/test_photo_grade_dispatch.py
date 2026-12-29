@@ -70,12 +70,13 @@ public final class PhotoDispatchCheck extends FixtureView {
     // Health-gauge control and hand state (no gauge outside gameplay, no hand bits from the game here).
     static final int HANDS_HOLDING=1<<16,HANDS_WEAPON=1<<17,HANDS_PLASMID=1<<18,HANDS_MELEE=1<<19,HANDS_VALID=1<<20;
     static final long VITALS_HOLD_MS=320,CENTER_HOLD_MS=400;static final int HINT_VITALS=1024;
-    boolean touchEnabled=true,showUse=true,centerHeld;
+    boolean touchEnabled=true,showUse=true,centerHeld,useVisible=true,showDiary;
     int vehicleFlags,centerId=-1,ammoId=-1;
     float centerX,centerY,ammoX,ammoY,weaponLastX,weaponLastY;
     long centerTime,centerContext,ammoTime;
     final Runnable centerHold=()->{},ammoHold=()->{};
     boolean ammoHit(float x,float y){return false;}
+    boolean ammoButtonHit(float x,float y){return false;}
     void weaponStick(float x,float y){throw new AssertionError();}
     final int[] customDisplay=new int[TouchLayout.COUNT];
     PhotoDispatchCheck(){java.util.Arrays.fill(customDisplay,-1);}

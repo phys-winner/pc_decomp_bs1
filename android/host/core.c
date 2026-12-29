@@ -28,6 +28,8 @@ VOID_HIDDEN double g_st[8];
 #endif
 VOID_HIDDEN int g_fp_top;
 VOID_HIDDEN uint16_t g_fpu_cw = 0x027F;
+uint16_t g_fpu_sw, g_fpu_tw = 0xffff;
+unsigned g_fpu_top_bias;
 VOID_HIDDEN uint64_t g_fp_round_mask = ~0ull, g_fp_store_mask = ~0ull;   /* of 0x027F (fp_cw_masks) */
 VOID_HIDDEN uint16_t g_seg_cs, g_seg_ds, g_seg_es, g_seg_fs, g_seg_gs, g_seg_ss;
 VOID_HIDDEN uint64_t g_mm[8];
@@ -626,6 +628,7 @@ void void_regs_save(void_regs *r)
     memcpy(r->st, g_st, sizeof g_st);
     memcpy(r->st_i64, g_st_i64, sizeof g_st_i64);
     r->fp_top = g_fp_top; r->fpu_cmp = void_fpu_cmp; r->fpu_cw = g_fpu_cw;
+    r->fpu_sw=g_fpu_sw; r->fpu_tw=g_fpu_tw; r->fpu_top_bias=g_fpu_top_bias;
     r->fp_round_mask = g_fp_round_mask; r->fp_store_mask = g_fp_store_mask;
     memcpy(r->mm, g_mm, sizeof g_mm);
     memcpy(r->xmm, g_xmm, sizeof g_xmm);
@@ -643,6 +646,7 @@ void void_regs_load(const void_regs *r)
     memcpy(g_st, r->st, sizeof g_st);
     memcpy(g_st_i64, r->st_i64, sizeof g_st_i64);
     g_fp_top = r->fp_top; void_fpu_cmp = r->fpu_cmp; g_fpu_cw = r->fpu_cw;
+    g_fpu_sw=r->fpu_sw; g_fpu_tw=r->fpu_tw; g_fpu_top_bias=r->fpu_top_bias;
     g_fp_round_mask = r->fp_round_mask; g_fp_store_mask = r->fp_store_mask;
     memcpy(g_mm, r->mm, sizeof g_mm);
     memcpy(g_xmm, r->xmm, sizeof g_xmm);
@@ -1453,6 +1457,18 @@ _Noreturn void void_fatal(const char *fmt, ...)
     }
     void_log_flush();
     _exit(70);
+}
+
+int void_lift32_span(uintptr_t memory, unsigned bytes, unsigned write, uint32_t pc)
+{
+    uintptr_t offset=memory-(uintptr_t)ADDR(0);
+    if (offset > UINT32_MAX || (uint64_t)offset+bytes > UINT64_C(0x100000000) ||
+        (write ? !void_vm_writable((uint32_t)offset,bytes) :
+                 !void_vm_readable((uint32_t)offset,bytes))) {
+        void_lift_trap(pc,"x87 environment requires a complete readable/writable image");
+        return 0;
+    }
+    return 1;
 }
 
 void void_lift_trap(uint32_t address, const char *instruction)

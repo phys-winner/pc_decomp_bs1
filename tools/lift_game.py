@@ -39,6 +39,13 @@ class CheckedLifter(Lifter):
         return predicates.get(condition, condition)
 
     def lift_instruction(self, instruction):
+        self._begin_instruction(instruction)
+        try:
+            return self._checked_instruction(instruction)
+        finally:
+            self._address16=False;self._math_memory=False;self._safe_mmx_memory=False
+
+    def _checked_instruction(self, instruction):
         mnemonic = instruction.mnemonic.split()[-1]
         operands = instruction.operands or ()
         next_address = (instruction.address + instruction.size) & 0xFFFFFFFF
@@ -60,24 +67,8 @@ class CheckedLifter(Lifter):
                     "SET_LO16(ebp, POP16_VAL(esp)); esp += 2; "
                     "SET_LO16(ebx, POP16_VAL(esp)); SET_LO16(edx, POP16_VAL(esp)); "
                     "SET_LO16(ecx, POP16_VAL(esp)); SET_LO16(eax, POP16_VAL(esp));"]
-        if mnemonic == "fnclex":
-            return ["{ extern void void_fpu_clear_exceptions(uint32_t); "
-                    f"void_fpu_clear_exceptions(0x{instruction.address:08X}u); }} "
-                    f"/* 0x{instruction.address:08X}: {instruction.mnemonic} {instruction.op_str} */"]
-        if mnemonic in ("fnsave", "fsave", "frstor"):
-            prefixes = []
-            for byte in instruction.bytes:
-                if byte not in (0xF0, 0xF2, 0xF3, 0x2E, 0x36, 0x3E, 0x26, 0x64, 0x65, 0x66, 0x67, 0x9B):
-                    break
-                prefixes.append(byte)
-            if (len(operands) != 1 or operands[0].type != X86_OP_MEM or
-                    any(byte in prefixes for byte in (0xF0, 0xF2, 0xF3, 0x67))):
-                return [f'void_lift_trap(0x{instruction.address:08X}u, "unsupported x87 save/restore operand");']
-            address = self._fmt_mem_addr(operands[0].mem)
-            return ["{ extern void void_fpu_state(uint32_t, uint32_t, int, int); "
-                    f"void_fpu_state((uint32_t)({address}), 0x{instruction.address:08X}u, "
-                    f"{int(mnemonic == 'frstor')}, {int(0x66 in prefixes)}); }} "
-                    f"/* 0x{instruction.address:08X}: {instruction.mnemonic} {instruction.op_str} */"]
+        if mnemonic in ("fnclex", "fclex", "fninit", "finit", "fnstenv", "fstenv", "fldenv", "fnsave", "fsave", "frstor"):
+            return super().lift_instruction(instruction)
         if mnemonic == "cmpxchg8b":
             operands = instruction.operands or ()
             prefix = []
@@ -103,10 +94,9 @@ class CheckedLifter(Lifter):
                     "_flag_a = (_cx8_flags & ~0x40u) | (_cx8_match << 6); "
                     "_flag_b = 0; _flag_k = FK_EFLAGS; _cf = _flag_a & 1u; } "
                     f"/* 0x{instruction.address:08X}: {instruction.mnemonic} {instruction.op_str} */"]
-        if mnemonic in ("fnstenv", "fstenv", "fldenv",
-                        "fxsave", "fxsave64", "fxrstor", "fxrstor64", "xsave", "xsave64",
+        if mnemonic in ("fxsave", "fxsave64", "fxrstor", "fxrstor64", "xsave", "xsave64",
                         "xsaveopt", "xsaveopt64", "xsaves", "xsaves64", "xrstor", "xrstor64",
-                        "xrstors", "xrstors64", "fninit", "finit", "fclex"):
+                        "xrstors", "xrstors64"):
             text = instruction.mnemonic + " " + instruction.op_str
             return [f"void_lift_trap(0x{instruction.address:08X}u, {json.dumps(text)}); "
                     f"/* 0x{instruction.address:08X}: {text} */"]
@@ -116,8 +106,8 @@ class CheckedLifter(Lifter):
         if mnemonic in ("fprem", "fprem1"):
             if instruction.operands:
                 return [f'void_lift_trap(0x{instruction.address:08X}u, "unsupported FPREM operands");']
-            return [f"void_fpu_remainder(0x{instruction.address:08X}u, {int(mnemonic == 'fprem1')}); "
-                    f"/* 0x{instruction.address:08X}: {instruction.mnemonic} {instruction.op_str} */"]
+            return [f"{{ g_st_i64[0] = 0; /* invalidate FILD shadow */ void_fpu_remainder(0x{instruction.address:08X}u, {int(mnemonic == 'fprem1')}); "
+                    f"/* 0x{instruction.address:08X}: {instruction.mnemonic} {instruction.op_str} */ }}"]
         if mnemonic in ("movsb", "movsw", "movsd"):
             prefixes = []
             for byte in instruction.bytes:

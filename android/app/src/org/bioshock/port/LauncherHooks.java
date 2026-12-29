@@ -36,16 +36,21 @@ public final class LauncherHooks implements PortHooks {
         android.system.Os.setenv("BIOSHOCK_R10_PIPE_WARMUP", Launch.option(context, "vulkan_pipeline_warmup"), true);
     }
 
+    // Both R10 backends can decode BC textures without a converted cache or GPU support.
+    @Override public boolean decodesOriginalTextures(String mode) { return rendererMode(mode) != null; }
+
     @Override public String optionProblem(Context context, String key, String value) {
         boolean textOption = "game_language".equals(key);
         if (!textOption && !"voice_language".equals(key)) return null;
         File folder = Launch.folder(context, "bioshock", "game");
         String text = GameLanguage.text(Launch.option(context, "game_language"));
-        List<String> missing = textOption ? GameLanguage.missing(folder, value, "int")
-            : GameLanguage.missing(folder, "int", GameLanguage.voice(text, value));
-        if (missing.isEmpty()) return null;
-        return "ru".equals(Launch.language(context))
-            ? "Не найдены файлы языка" : "Language files not found";
+        String missing = textOption ? GameLanguage.firstMissing(folder, value, "int")
+            : GameLanguage.firstMissing(folder, "int", GameLanguage.voice(text, value));
+        if (missing == null) return null;
+        boolean ru = "ru".equals(Launch.language(context));
+        String reason = textOption ? (ru ? "Нет файла перевода" : "Missing text file")
+                                  : (ru ? "Нет файла озвучки" : "Missing voice file");
+        return reason + " " + new File(missing).getName();
     }
 
     @Override public List<String> missing(Context context, String distribution, String part, File folder) {
@@ -112,10 +117,20 @@ public final class LauncherHooks implements PortHooks {
     }
 
     @Override public String rendererWarning(Context context, String mode, String gpu, String driver) {
-        boolean gles = "gles".equals(mode) && ((gpu.equals("Mali-G51") && driver.contains("r18p0")) ||
-            (gpu.equals("Mali-T830") && driver.contains("r28p0")) ||
-            (gpu.startsWith("Mali-G76") && driver.contains("r26p0")));
-        if (!gles) return null;
+        if (gpu == null) return null;
+        // On the G51 the system driver also lost the Vulkan device at full scale without a cache.
+        // Warn without switching a working profile or excluding either renderer.
+        if ("vulkan".equals(mode) && gpu.startsWith("Mali-G51"))
+            return "ru".equals(Launch.language(context))
+                ? "На Mali-G51 при 100% без кэша текстур наблюдались сбои Vulkan. При сбое попробуйте OpenGL ES."
+                : "Vulkan failures occurred on Mali-G51 at 100% without a texture cache. If this happens, try OpenGL ES.";
+        if (!"gles".equals(mode) || driver == null) return null;
+        if (gpu.startsWith("Mali-G51") && driver.contains("r18p0"))
+            return "ru".equals(Launch.language(context))
+                ? "На этом драйвере возможен чёрный экран. В таком случае попробуйте Vulkan с кэшем текстур."
+                : "This driver may show a black screen. If so, try Vulkan with a texture cache.";
+        if (!(gpu.equals("Mali-T830") && driver.contains("r28p0")) &&
+                !(gpu.startsWith("Mali-G76") && driver.contains("r26p0"))) return null;
         return "ru".equals(Launch.language(context))
             ? "Этот драйвер может показывать чёрный кадр. Выберите системный Vulkan."
             : "This driver can show a black frame. Select system Vulkan.";
