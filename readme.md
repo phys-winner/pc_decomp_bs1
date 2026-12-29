@@ -38,6 +38,14 @@ Archives with `.rus_fsd` banks require an APK with FSD1 support. Keep each
 delta beside its matching English `.fsb` in `Content/Sounds_Windows`. Select
 Russian under **Voice language** to play using the compact banks.
 
+### HyperOS performance profiles
+
+On Xiaomi HyperOS, starting BioShock from its icon can show a package name
+suggestion before the Game Turbo tip. The launcher opens the external tool
+in your browser only if you choose to open it. It never renames the app.
+Results depend on the device and profile. Renamed builds skip this prompt.
+Choosing **Don’t show again** affects only the package name suggestion.
+
 ### Frame pacing and input
 
 * **Prepare shaders before play** gives priority work a startup budget of

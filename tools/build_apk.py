@@ -20,6 +20,7 @@ from elf_identity import assert_runtime_identity
 import extract_ios_controls
 
 ROOT = Path(__file__).resolve().parents[1]
+APPLICATION_ID = "org.bioshock.port"
 NATIVE_PROFILE_DEFAULT_SHA256 = "da5b52de385974392d025cff06252357f8c150b85098682235bdf1c0b14ffac0"
 # Deflate level of the stripped libbioshock.so entry. The extracted ELF is unchanged.
 SHIPPED_LIBRARY_COMPRESSLEVEL = 9
@@ -53,6 +54,16 @@ def pgo_decision(receipt, matched=True, allow_no_pgo=False, diagnostics=False):
         return True, "Warning: " + message + " Continuing because " + (
             "--allow-no-pgo" if allow_no_pgo else "--diagnostics") + " was given."
     return False, message + " Rebuild with the default --pgo-use profile or use --allow-no-pgo for diagnostics."
+
+
+def verify_package_profile(apk, launcher_package):
+    """Keep the HyperOS prompt enabled even when an external launcher is supplied."""
+    app = json.loads(apk.read("assets/launcher/port.json"))["app"]
+    if app.get("originalApplicationId") != APPLICATION_ID:
+        raise ValueError(f"HyperOS profile notice requires originalApplicationId={APPLICATION_ID}")
+    descriptor = "L" + launcher_package.replace(".", "/") + "/PackageProfileNotice;"
+    if descriptor.encode() not in apk.read("classes.dex"):
+        raise ValueError("Use a shared launcher with HyperOS package profile support")
 
 
 def launcher_sources():
@@ -270,9 +281,11 @@ def main():
         sys.path.insert(0, str(LAUNCHER / "tools"))
         import launcher as port_launcher
         prepared = port_launcher.prepare(ROOT / "android/port.json", ROOT / "android/app/AndroidManifest.xml", stage / "launcher")
+        manifest_text = Path(prepared["manifest"]).read_text(encoding="utf-8")
+        if port_launcher.manifest_attribute(manifest_text, "package") != APPLICATION_ID:
+            parser.error(f"Expected the original BioShock package {APPLICATION_ID} before aliasing")
         shutil.copytree(Path(prepared["assets"]) / "launcher", assets / "launcher")
-        min_sdk = int(port_launcher.manifest_attribute(Path(prepared["manifest"]).read_text(encoding="utf-8"),
-                                                       "android:minSdkVersion"))
+        min_sdk = int(port_launcher.manifest_attribute(manifest_text, "android:minSdkVersion"))
         manifest_sha = sha(Path(prepared["manifest"]))
         probe = port_launcher.build_probe(stage / "probe", prepared["package"], api=min_sdk) if prepared["probe"] else None
         resources = stage / "resources.zip"
@@ -305,6 +318,7 @@ def main():
         run(java / "java.exe", "-jar", signer, "verify", "--verbose", out)
         run(tools / "zipalign.exe", "-c", "-P", "16", "4", out)
     with zipfile.ZipFile(out) as apk:
+        verify_package_profile(apk, prepared["package"])
         for name in ("libvulkan_panfrost.so", "libvulkan_panfrost_jm.so"):
             if hashlib.sha256(apk.read(f"lib/arm64-v8a/{name}")).hexdigest() != pinned[runtime[name]]:
                 raise ValueError(f"Packaged {name} differs from the pinned native bundle")
@@ -319,7 +333,7 @@ def main():
         raise ValueError("Source or shipping library changed during APK packaging")
     receipt = {"apk": str(out), "sha256": hashlib.sha256(out.read_bytes()).hexdigest(),
                **library_receipt, "pgo": built.get("pgo"),
-               "package": "org.bioshock.port", "native_dependencies": native_pins,
+               "package": APPLICATION_ID, "native_dependencies": native_pins,
                "renderers": ["gles", "vulkan", "vulkan-turnip", "vulkan-panvk"],
                "min_sdk": min_sdk,
                "renderer": "OpenGL ES 3.2 and Vulkan 1.1 or 1.0 with VK_KHR_maintenance1",
